@@ -1,8 +1,9 @@
-//! Dev tasks: `cargo xtask ci`, `cargo xtask fetch`, `cargo xtask bench`, `cargo xtask gui-bench`, `cargo xtask smoke`, `cargo xtask bundle`, `cargo xtask icon`.
+//! Dev tasks: `cargo xtask ci`, `cargo xtask fetch`, `cargo xtask bench`, `cargo xtask gui-bench`, `cargo xtask smoke`, `cargo xtask bundle`, `cargo xtask dmg`, `cargo xtask icon`.
 
 mod bench;
 mod bundle;
 mod ci;
+mod dmg;
 mod fetch;
 mod gen_fixtures;
 mod gui_bench;
@@ -36,8 +37,11 @@ enum Command {
     GuiBench(gui_bench::GuiBenchArgs),
     /// Opt-in smoke test: import a 1% sample of the real dumps and check a few lookups.
     Smoke(smoke::SmokeArgs),
-    /// Build the macOS .app (universal, ad-hoc signed) and a zip under target/dist/.
+    /// Build the macOS .app (universal, ad-hoc signed) and a zip under target/dist/. With --db
+    /// the dictionary goes into the app and no zip is made.
     Bundle(bundle::BundleArgs),
+    /// Build a drag-to-install .dmg (APFS, lzfse) of the app with the given dict.db inside.
+    Dmg(dmg::DmgArgs),
     /// Render the app icon: crates/app/assets/icon/AppIcon.icns and icon-1024.png.
     Icon(icon::IconArgs),
 }
@@ -62,6 +66,7 @@ fn run() -> Result<()> {
         Command::GuiBench(args) => gui_bench::run(&root, &args),
         Command::Smoke(args) => smoke::run(&root, &args),
         Command::Bundle(args) => bundle::run(&root, &args),
+        Command::Dmg(args) => dmg::run(&root, &args),
         Command::Icon(args) => icon::run(&root, &args),
     }
 }

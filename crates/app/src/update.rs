@@ -602,8 +602,8 @@ fn join_and(items: &[String]) -> String {
 
 /// The notice after an update whose DB will not be used on the next start: the DB in use
 /// came from an explicit `--db` / `OPENDICT_DB` (authoritative on every start) at another
-/// path. Otherwise `None`: the data dir comes before "next to the executable" and "next to
-/// the .app" in `dict_core::locate_db`'s order, so a DB found there (or no DB at all) is
+/// path. Otherwise `None`: the data dir comes before the copy bundled in the .app, "next to the
+/// executable" and "next to the .app" in `dict_core::locate_db`'s order, so a DB found there (or no DB at all) is
 /// replaced by the new one in the data dir on the next start too.
 ///
 /// `explicit`: the source of the explicit choice, if there was one ([`explicit_source`]);
@@ -947,6 +947,7 @@ mod tests {
         assert_eq!(location_notice(None, None, &live), None);
         for s in [
             CandidateSource::DataDir,
+            CandidateSource::Bundled,
             CandidateSource::ExeDir,
             CandidateSource::AppBundleDir,
         ] {

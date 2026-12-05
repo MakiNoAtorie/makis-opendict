@@ -1,7 +1,8 @@
 //! Schema, migrations, text folding and the query API. No UI, no network.
 //!
 //! # Query API
-//! - [`locate_db`] finds `dict.db` (flag, `OPENDICT_DB`, data dir, next to the executable).
+//! - [`locate_db`] finds `dict.db` (flag, `OPENDICT_DB`, data dir, bundled in the .app,
+//!   next to the executable).
 //! - [`Dict::open`] opens it read-only (`immutable=1`) and checks the schema version;
 //!   [`Dict::meta`] has the provenance for the About screen.
 //! - [`Dict::complete`]: prefix autocomplete. [`Dict::lookup`]: ranked lookup in tiers

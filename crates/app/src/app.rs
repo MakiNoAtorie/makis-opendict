@@ -105,7 +105,8 @@ enum Db {
     Missing(MissingDb),
 }
 
-/// Finds and opens `dict.db` (`--db`, `OPENDICT_DB`, data dir, next to the executable).
+/// Finds and opens `dict.db` (`--db`, `OPENDICT_DB`, data dir, bundled in the .app, next to the
+/// executable).
 #[cfg(test)]
 fn open_db(db_flag: Option<&Path>) -> Db {
     open_located(&locate_db(db_flag))
@@ -1015,9 +1016,10 @@ impl App {
     /// The update always writes to `<data dir>/dict.db`, which is opened for this session.
     /// On the next start that file is found too, unless an explicit `--db`/`OPENDICT_DB`
     /// names another file (then [`update::location_notice`] says so): in
-    /// `dict_core::locate_db`'s order the data dir comes before "next to the executable"
-    /// and "next to the .app", so a DB found there before the update is shadowed by the new
-    /// one from now on.
+    /// `dict_core::locate_db`'s order the data dir comes before the copy bundled in the .app,
+    /// "next to the executable" and "next to the .app", so a DB found there before the update
+    /// is shadowed by the new one from now on. The bundled copy itself is never written: `live`
+    /// is always the data dir's file, even when the DB in use was the bundled one.
     fn finish_update(&mut self, outcome: &updater::UpdateOutcome) {
         // Bench mode shows canned states only: its "Retry swap" must never rename anything
         // over the user's real `<data dir>/dict.db`.

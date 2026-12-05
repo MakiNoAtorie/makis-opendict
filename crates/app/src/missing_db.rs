@@ -38,8 +38,9 @@ fn translocation_hint(exe: Option<&Path>, mac: bool) -> Option<&'static str> {
 }
 
 /// The places to suggest for a `dict.db`: the data dir and the executable-relative folders
-/// that were really checked (`tried`; the `.app` folder is listed only when the executable
-/// is in a bundle).
+/// that were really checked (`tried`; the bundled copy and the `.app` folder are listed only
+/// when the executable is in a bundle). The bundled copy is not offered as a place to put a
+/// file by hand, because it is part of the app.
 fn suggested_places(data_dir: Option<&str>, tried: &[Tried]) -> Vec<String> {
     let mut v: Vec<String> = data_dir
         .map(|d| format!("data directory: {d}"))
@@ -232,6 +233,10 @@ mod tests {
     fn help_lists_the_places_that_were_checked() {
         let t = [
             tried(CandidateSource::DataDir, "/d/dict.db"),
+            tried(
+                CandidateSource::Bundled,
+                "/A.app/Contents/Resources/dict.db",
+            ),
             tried(CandidateSource::ExeDir, "/A.app/Contents/MacOS/dict.db"),
             tried(CandidateSource::AppBundleDir, "/dict.db"),
         ];
@@ -244,6 +249,7 @@ mod tests {
                 "next to the .app bundle: /dict.db",
             ]
         );
+        // The bundled copy is listed under "Places checked" but not suggested for hand copies.
         // An explicit flag checks nothing else: no executable-relative suggestions.
         let flag = [tried(CandidateSource::Flag, "/x")];
         assert_eq!(suggested_places(None, &flag), Vec::<String>::new());
