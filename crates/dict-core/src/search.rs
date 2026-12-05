@@ -896,6 +896,25 @@ mod tests {
     }
 
     #[test]
+    fn sense_gloss_by_number() {
+        let d = mem_dict_with(&[("es", "a", 2)], false);
+        for (id, ord, gloss) in [(10, 5, "second"), (11, 2, "first")] {
+            d.connection()
+                .execute(
+                    "INSERT INTO senses(id, entry_id, ord, gloss) VALUES (?1, 1, ?2, ?3)",
+                    (id, ord, gloss),
+                )
+                .unwrap();
+        }
+        let g = |n| d.sense_gloss(EntryId(1), n).unwrap();
+        assert_eq!(g(1).as_deref(), Some("first"));
+        assert_eq!(g(2).as_deref(), Some("second"));
+        assert_eq!(g(3), None);
+        assert_eq!(g(0), None);
+        assert_eq!(d.sense_gloss(EntryId(99), 1).unwrap(), None);
+    }
+
+    #[test]
     fn exact_key_ignores_case_not_accents() {
         assert_eq!(exact_key("Año"), exact_key("año"));
         assert_ne!(exact_key("ano"), exact_key("año"));

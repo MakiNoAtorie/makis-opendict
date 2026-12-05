@@ -7,7 +7,15 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+dict-core = { workspace = true }
 eframe = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+# The root has no workspace entry for `importer` (as in dict-cli).
+importer = { path = "../importer" }
+fixtures = { workspace = true }
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

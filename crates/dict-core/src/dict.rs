@@ -167,7 +167,23 @@ fn immutable_uri(path: &Path) -> String {
 }
 
 /// [`immutable_uri`] of an already absolute path, as bytes.
+///
+/// Windows verbatim paths (`\\?\C:\x`, `\\?\UNC\server\share\x`, as returned by
+/// `std::fs::canonicalize`) are turned back into their plain form first: SQLite's URI parser
+/// would otherwise see `?` (percent-encoded) as part of the path and fail to open the file.
 fn uri_from_absolute(bytes: &[u8]) -> String {
+    let unverbatim: Vec<u8>;
+    let bytes = if let Some(rest) = bytes.strip_prefix(br"\\?\UNC\") {
+        unverbatim = [br"\\".as_slice(), rest].concat();
+        &unverbatim[..]
+    } else if let Some(rest) = bytes
+        .strip_prefix(br"\\?\")
+        .filter(|r| r.len() >= 2 && r[0].is_ascii_alphabetic() && r[1] == b':')
+    {
+        rest
+    } else {
+        bytes
+    };
     let sep = |b: Option<&u8>| matches!(b, Some(b'/' | b'\\'));
     let mut s = String::with_capacity(bytes.len() + 24);
     s.push_str("file:");
@@ -320,6 +336,15 @@ mod tests {
         assert_eq!(
             uri_from_absolute(b"//net/dict.db"),
             "file:////net/dict.db?immutable=1"
+        );
+        // Verbatim paths lose their `\\?\` prefix.
+        assert_eq!(
+            uri_from_absolute(br"\\?\C:\Users\me\dict.db"),
+            "file:/C:/Users/me/dict.db?immutable=1"
+        );
+        assert_eq!(
+            uri_from_absolute(br"\\?\UNC\server\share\dict.db"),
+            "file:////server/share/dict.db?immutable=1"
         );
         let rel = immutable_uri(Path::new("dict.db"));
         assert!(rel.starts_with("file:/") && rel.ends_with("/dict.db?immutable=1"));

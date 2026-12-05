@@ -144,6 +144,20 @@ pub struct Inflection {
 }
 
 impl Dict {
+    /// The gloss of sense `number` (1-based, as in [`Sense::number`]) of entry `id`, without
+    /// loading the whole entry: one indexed query. For snippets in a results list. `None` if
+    /// the entry has no such sense (or no such id).
+    pub fn sense_gloss(&self, id: EntryId, number: u32) -> Result<Option<String>, Error> {
+        if number == 0 {
+            return Ok(None);
+        }
+        Ok(self
+            .connection()
+            .prepare_cached(sql::SENSE_GLOSS)?
+            .query_row([id.0, i64::from(number) - 1], |r| r.get(0))
+            .optional()?)
+    }
+
     /// Loads the full entry `id`: six indexed queries (entry, senses, examples, translations,
     /// relations, forms), no per-sense queries.
     ///

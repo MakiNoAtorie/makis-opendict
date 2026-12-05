@@ -404,7 +404,7 @@ struct Stats {
 }
 
 /// Nearest-rank percentile of an ascending slice (`p` in 0..=100). `None` if it is empty.
-fn percentile(sorted: &[f64], p: f64) -> Option<f64> {
+pub(crate) fn percentile(sorted: &[f64], p: f64) -> Option<f64> {
     if sorted.is_empty() {
         return None;
     }
@@ -434,7 +434,7 @@ fn csv_field(s: &str) -> String {
     }
 }
 
-fn csv_line(fields: &[&str]) -> String {
+pub(crate) fn csv_line(fields: &[&str]) -> String {
     fields
         .iter()
         .map(|f| csv_field(f))
@@ -487,7 +487,7 @@ impl Row {
 }
 
 /// Appends `lines` to `path`, writing the header first if the file is new or empty.
-fn append_csv(path: &Path, lines: &[String]) -> Result<()> {
+pub(crate) fn append_csv(path: &Path, lines: &[String]) -> Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
@@ -513,7 +513,7 @@ fn append_csv(path: &Path, lines: &[String]) -> Result<()> {
 // --- Environment (timestamp, git, machine, OS) ----------------------------------------------
 
 /// `SystemTime` as RFC 3339 UTC, e.g. `2026-12-05T14:03:09Z`.
-fn rfc3339_utc(t: SystemTime) -> String {
+pub(crate) fn rfc3339_utc(t: SystemTime) -> String {
     let secs = t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
@@ -549,7 +549,7 @@ fn command_output(cmd: &str, args: &[&str], dir: Option<&Path>) -> Option<String
 
 /// `git rev-parse --short HEAD`, plus `-dirty` if tracked or untracked files changed outside
 /// `bench/` (the results file itself must not make every later run look dirty).
-fn git_sha(root: &Path) -> String {
+pub(crate) fn git_sha(root: &Path) -> String {
     let Some(sha) = command_output("git", &["rev-parse", "--short", "HEAD"], Some(root)) else {
         return "unknown".into();
     };
@@ -564,7 +564,7 @@ fn git_sha(root: &Path) -> String {
 
 /// The hardware model, best effort. The CPU name rather than the host name on Windows, so the
 /// committed CSV does not carry a computer name.
-fn default_machine() -> String {
+pub(crate) fn default_machine() -> String {
     if cfg!(target_os = "macos") {
         let model = command_output("sysctl", &["-n", "hw.model"], None);
         let cpu = command_output("sysctl", &["-n", "machdep.cpu.brand_string"], None);
@@ -589,7 +589,7 @@ fn default_machine() -> String {
 }
 
 /// `macos-aarch64 26.1`: `std::env::consts` plus the OS version when it is cheap to get.
-fn os_description() -> String {
+pub(crate) fn os_description() -> String {
     let base = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
     let version = if cfg!(target_os = "macos") {
         command_output("sw_vers", &["-productVersion"], None)

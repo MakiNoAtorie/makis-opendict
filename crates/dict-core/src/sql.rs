@@ -72,6 +72,10 @@ pub(crate) const ENTRY: &str = "SELECT id, lang, word, pos, etym_no, n_senses, i
 pub(crate) const SENSES: &str =
     "SELECT id, ord, gloss, tags FROM senses WHERE entry_id = ?1 ORDER BY ord";
 
+/// Results list snippet: the gloss of the `?2`-th sense (0-based) of entry `?1`.
+pub(crate) const SENSE_GLOSS: &str =
+    "SELECT gloss FROM senses WHERE entry_id = ?1 ORDER BY ord LIMIT 1 OFFSET ?2";
+
 /// Entry view: every example of the entry, by sense then example order.
 pub(crate) const EXAMPLES: &str = "SELECT x.sense_id, x.text, x.translation \
      FROM senses s JOIN examples x ON x.sense_id = s.id \
@@ -95,6 +99,7 @@ pub(crate) const ALL: &[(&str, &str)] = &[
     ("reverse", REVERSE),
     ("entry", ENTRY),
     ("senses", SENSES),
+    ("sense_gloss", SENSE_GLOSS),
     ("examples", EXAMPLES),
     ("translations", TRANSLATIONS),
     ("relations", RELATIONS),

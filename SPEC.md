@@ -159,7 +159,11 @@ favorites(lang TEXT, word TEXT, pos TEXT, added_ts INTEGER, PRIMARY KEY(lang, wo
 ## UI: "retro look", defined
 - A fixed palette: a warm paper/amber light theme and a near-black/amber-or-green dark theme. **No blue hues**: hue 180°–260° is excluded everywhere, including focus rings, selection, and links.
 - Hard 1–2 px borders, no shadows or blur, no rounded corners above 2 px.
-- One bundled OFL monospace or pixel-style font. It must cover Latin-1, Latin Extended-A, and the IPA block, so check its coverage of `ñ`, `ü`, `¿`, `¡`, and IPA.
+- Bundled fonts, all checked for Latin-1, Latin Extended-A, IPA and the Greek letters IPA uses (`ñ ü ¿ ¡ ɲ ʎ ɾ β θ`). They are subsets kept in `crates/app/assets/fonts/`, with licenses and provenance in `FONTS.md` there.
+  - **Default: DejaVu Sans Mono.**
+  - Options: Fixedsys Excelsior, GNU Unifont, Cozette (pixel fonts), and Iosevka Term.
+  - The chosen font is persisted. Only that font is loaded, and switching takes effect without a restart.
+  - Pixel fonts are drawn only at whole multiples of their grid size (16 px; 13 px for Cozette), so for them text size steps through those multiples.
 - Text size is adjustable (Ctrl/Cmd +/−) and persisted.
 - Accessibility uses AccessKit through eframe's `accesskit` feature. The search box, the results list and the entry sections all get labels.
 - Window size, position and theme are persisted with eframe's `persistence` feature. History and favorites stay in `user.db`.
@@ -194,7 +198,7 @@ favorites(lang TEXT, word TEXT, pos TEXT, added_ts INTEGER, PRIMARY KEY(lang, wo
    - golden tests pass for the ranking cases (`ano`/`año`, `cancion`, `fui`, `once`, an empty query, a query with no hits)
    - the benchmark meets the lookup target
 4. **GUI v1.** Search box, results list, entry view, direction toggle, and a missing-DB screen.
-   *Spike first:* measure idle memory and cold start of a minimal eframe window (`glow`) with the bundled font loaded, on both OSes. If it is over budget, try `wgpu` or trim the font atlas before building further.
+   *Spike first:* measure idle memory and cold start of a minimal eframe window (`glow`) with the bundled font loaded, on both OSes. If it is over budget, try `wgpu` or trim the font atlas before building further. *(Done: glow ~120 ms / 102–112 MB, wgpu ~110 ms / 130–139 MB on an M4; glow kept, wgpu dropped, target raised to 120 MB. Results in `bench/results.csv`, harness `cargo xtask gui-bench`.)*
    *Entry view:* clickable words are laid out with `ui.horizontal_wrapped`, one link per word. Long entries are virtualized with `ScrollArea::show_rows` or by laying out only the senses that are visible.
    *Done when:* the cold-start and memory targets are met with the real DB.
 5. **Navigation.** Clickable words, back and forward, history, favorites.
@@ -202,7 +206,13 @@ favorites(lang TEXT, word TEXT, pos TEXT, added_ts INTEGER, PRIMARY KEY(lang, wo
    - Full keyboard use: the search box is always reachable with Ctrl/Cmd+L, ↑/↓ move through results, and Enter opens an entry.
    - A global hotkey shows and focuses the app. The default is Ctrl+Alt+D on Windows and ⌥⌘D on macOS, and it can be changed.
    - Light and dark themes that follow the OS by default.
-   - The About & Licenses screen.
+   - The About & Licenses screen, which includes the license of every bundled font.
+   - A font picker, offering the bundled fonts listed under "retro look".
+   - *Carried over from the CP4 review:*
+     - Text size: turn off egui's built-in `zoom_with_keyboard`, which scales by any factor and may persist it. Handle Ctrl/Cmd +/− in the app, so pixel fonts keep their grid steps.
+     - Pixel fonts on Windows at 125 % scaling: 16 pt becomes 20 px. The grid rule must work in physical pixels, using `pixels_per_point`.
+     - Ship the font license texts. OFL and MIT require it: show them in About and put the files in the zip or bundle.
+     - Decide at packaging whether "next to the executable" should also check the folder containing the `.app`, since inside a bundle the executable is in `Contents/MacOS`.
 7. **In-app database update.** An "Update database" button, which is the only way the app ever goes online.
    - The download and kaikki filter code moves from `xtask` into the `updater` crate. `xtask fetch` then calls `updater`.
    - The button asks for confirmation and shows the download size (about 3 GB) and the expected time. The update then runs in the background with progress and can be cancelled: download → filter → import into `dict.db.tmp` in the platform data dir → atomic swap → reopen. The old DB stays in use until the swap. A failure or cancel leaves it untouched.
@@ -219,7 +229,7 @@ All targets are measured on a reference machine, which is recorded in the CSV (e
 | Lookup | p95 < 10 ms | warm (DB pages cached; second run of the query set), full pipeline: fold → rank → load entry |
 | Autocomplete | p95 < 5 ms | prefix query returning the top 20 |
 | Cold start | < 300 ms | process spawn → first frame with the search box focused, after OS file cache warm-up |
-| Idle memory | < 50 MB | macOS `footprint` phys_footprint / Windows private working set, 10 s after start, one entry shown |
+| Idle memory | < 120 MB | macOS `footprint` phys_footprint / Windows private working set, 10 s after start, one entry shown. **[decision, CP4 spike]** This is the total and includes GPU driver memory: on macOS an empty glow window already costs ~60 MB of driver memory (wgpu ~100 MB), so the original 50 MB was unreachable with egui. The spike measured 102–112 MB with no DB. |
 | Import | < 15 min | full rebuild from all raw dumps |
 
 - SQLite settings in the app: `cache_size` of about 8 MB, `mmap_size=0` (so the memory measurement stays honest), `temp_store=memory`.

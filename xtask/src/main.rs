@@ -1,10 +1,11 @@
-//! Dev tasks: `cargo xtask ci`, `cargo xtask fetch`, `cargo xtask bench`.
+//! Dev tasks: `cargo xtask ci`, `cargo xtask fetch`, `cargo xtask bench`, `cargo xtask gui-bench`.
 
 mod bench;
 mod ci;
 mod fetch;
 mod filter;
 mod gen_fixtures;
+mod gui_bench;
 mod manifest;
 
 use std::path::{Path, PathBuf};
@@ -30,6 +31,8 @@ enum Command {
     GenFixtures(gen_fixtures::GenFixturesArgs),
     /// Run the lookup and autocomplete benchmark against a full dict.db (release builds only).
     Bench(bench::BenchArgs),
+    /// Measure the GUI's cold start and idle memory (release build of `app` required).
+    GuiBench(gui_bench::GuiBenchArgs),
 }
 
 /// The workspace root, derived from this crate's manifest dir (not the cwd).
@@ -49,6 +52,7 @@ fn run() -> Result<()> {
         Command::Fetch(args) => fetch::run(&root, &args),
         Command::GenFixtures(args) => gen_fixtures::run(&args),
         Command::Bench(args) => bench::run(&root, &args),
+        Command::GuiBench(args) => gui_bench::run(&root, &args),
     }
 }
 

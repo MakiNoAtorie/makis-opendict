@@ -32,3 +32,21 @@ timestamp,git_sha,machine,os,metric,query,direction,iterations,p50_ms,p95_ms,max
 2026-12-05T13:59:51Z,afef79b-dirty,"Apple M4 (Mac16,12)",macos-aarch64 27.0.1,autocomplete,miss,es-en,1,0.032,0.801,1.392,34
 2026-12-05T13:59:51Z,afef79b-dirty,"Apple M4 (Mac16,12)",macos-aarch64 27.0.1,autocomplete,miss,en-es,1,0.034,1.182,2.252,33
 2026-12-05T13:59:51Z,afef79b-dirty,"Apple M4 (Mac16,12)",macos-aarch64 27.0.1,autocomplete,miss,syn,1,0.053,1.643,2.334,33
+2026-12-05T17:45:36Z,24fb091-dirty,"Apple M4 (Mac16,12)",macos-aarch64 27.0.1,cold_start,dejavu,*,5,123.059,140.926,140.926,pass
+2026-12-05T17:45:36Z,24fb091-dirty,"Apple M4 (Mac16,12)",macos-aarch64 27.0.1,idle_memory_mb,dejavu,*,5,111.9,112.1,112.1,mb=111.9 FAIL
+2026-12-05T17:45:36Z,24fb091-dirty,"Apple M4 (Mac16,12)",macos-aarch64 27.0.1,cold_start,fixedsys,*,5,120.327,124.495,124.495,pass
+2026-12-05T17:45:36Z,24fb091-dirty,"Apple M4 (Mac16,12)",macos-aarch64 27.0.1,idle_memory_mb,fixedsys,*,5,102.4,104.9,104.9,mb=102.4 FAIL
+2026-12-05T17:45:36Z,24fb091-dirty,"Apple M4 (Mac16,12)",macos-aarch64 27.0.1,cold_start,unifont,*,5,120.672,127.351,127.351,pass
+2026-12-05T17:45:36Z,24fb091-dirty,"Apple M4 (Mac16,12)",macos-aarch64 27.0.1,idle_memory_mb,unifont,*,5,102.3,104.8,104.8,mb=102.3 FAIL
+2026-12-05T17:45:36Z,24fb091-dirty,"Apple M4 (Mac16,12)",macos-aarch64 27.0.1,cold_start,cozette,*,5,123.241,124.800,124.800,pass
+2026-12-05T17:45:36Z,24fb091-dirty,"Apple M4 (Mac16,12)",macos-aarch64 27.0.1,idle_memory_mb,cozette,*,5,102.6,104.7,104.7,mb=102.6 FAIL
+2026-12-05T17:45:36Z,24fb091-dirty,"Apple M4 (Mac16,12)",macos-aarch64 27.0.1,cold_start,iosevka,*,5,115.768,120.271,120.271,pass
+2026-12-05T17:45:36Z,24fb091-dirty,"Apple M4 (Mac16,12)",macos-aarch64 27.0.1,idle_memory_mb,iosevka,*,5,104.8,104.9,104.9,mb=104.8 FAIL
+2026-12-05T17:48:52Z,24fb091-dirty,"Apple M4 (Mac16,12)",macos-aarch64 27.0.1,cold_start,dejavu/wgpu,*,5,114.872,122.017,122.017,pass
+2026-12-05T17:48:52Z,24fb091-dirty,"Apple M4 (Mac16,12)",macos-aarch64 27.0.1,idle_memory_mb,dejavu/wgpu,*,5,135.9,138.6,138.6,mb=135.9 FAIL
+2026-12-05T17:49:42Z,24fb091-dirty,"Apple M4 (Mac16,12)",macos-aarch64 27.0.1,cold_start,fixedsys/wgpu,*,5,103.667,110.885,110.885,pass
+2026-12-05T17:49:42Z,24fb091-dirty,"Apple M4 (Mac16,12)",macos-aarch64 27.0.1,idle_memory_mb,fixedsys/wgpu,*,5,132.5,135.0,135.0,mb=132.5 FAIL
+2026-12-05T18:34:57Z,24fb091-dirty,"Apple M4 (Mac16,12)",macos-aarch64 27.0.1,cold_start,dejavu q=casa,*,5,121.143,126.671,126.671,pass
+2026-12-05T18:34:57Z,24fb091-dirty,"Apple M4 (Mac16,12)",macos-aarch64 27.0.1,idle_memory_mb,dejavu q=casa,*,5,87.4,140.0,140.0,mb=87.4 pass
+2026-12-05T18:35:47Z,24fb091-dirty,"Apple M4 (Mac16,12)",macos-aarch64 27.0.1,cold_start,fixedsys q=casa,*,5,121.255,129.122,129.122,pass
+2026-12-05T18:35:47Z,24fb091-dirty,"Apple M4 (Mac16,12)",macos-aarch64 27.0.1,idle_memory_mb,fixedsys q=casa,*,5,83.6,87.3,87.3,mb=83.6 pass
