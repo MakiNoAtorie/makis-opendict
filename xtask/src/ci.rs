@@ -37,6 +37,39 @@ const NETWORK_DENYLIST: &[&str] = &[
     "socket2",
     "tokio-rustls",
     "ehttp",
+    "minreq",
+    "tiny_http",
+    "tiny-http",
+    "http-client",
+    "awc",
+    "async-h1",
+    "async-tls",
+    "async-native-tls",
+    "ureq-proto",
+    "trust-dns-resolver",
+    "hickory-resolver",
+    "hickory-proto",
+    "c-ares",
+    "libcurl",
+    "websocket",
+];
+
+/// Name prefixes of networking crate families (`hyper-rustls`, `tokio-native-tls`, ...). A crate
+/// matches when its name is the prefix or starts with it plus `-` or `_`. Plain `tokio` is not
+/// denied: it is only a wasm-target dependency of winit (`cargo tree --target all` lists it).
+const NETWORK_PREFIXES: &[&str] = &[
+    "hyper",
+    "rustls",
+    "openssl",
+    "native-tls",
+    "ureq",
+    "reqwest",
+    "curl",
+    "tungstenite",
+    "quinn",
+    "tokio-",
+    "isahc",
+    "attohttpc",
 ];
 
 /// The one crate allowed to do networking (checkpoint 7). Only `app` may depend on it, and
@@ -57,6 +90,7 @@ const STEPS: &[Step] = &[
         name: "clippy",
         args: &[
             "clippy",
+            "--locked",
             "--workspace",
             "--all-targets",
             "--",
@@ -66,12 +100,13 @@ const STEPS: &[Step] = &[
     },
     Step {
         name: "test",
-        args: &["test", "--workspace"],
+        args: &["test", "--locked", "--workspace"],
     },
     Step {
         name: "clippy (windows-gnu cross-check)",
         args: &[
             "clippy",
+            "--locked",
             "--workspace",
             "--all-targets",
             "--target",
@@ -141,7 +176,16 @@ pub fn run(root: &Path) -> Result<()> {
 
 fn cargo_tree(cargo: &OsStr, root: &Path, pkg: &str, extra: &[&str]) -> Result<String> {
     let out = Command::new(cargo)
-        .args(["tree", "-p", pkg, "--target", "all", "-e", "normal,build"])
+        .args([
+            "tree",
+            "--locked",
+            "-p",
+            pkg,
+            "--target",
+            "all",
+            "-e",
+            "normal,build",
+        ])
         .args(extra)
         .args(["--prefix", "none", "--format", "{p}"])
         .current_dir(root)
@@ -177,7 +221,7 @@ fn check_offline(cargo: &OsStr, root: &Path) -> Result<()> {
         } else {
             tree
         };
-        for krate in denied_crates(&tree, NETWORK_DENYLIST) {
+        for krate in denied_crates(&tree, NETWORK_DENYLIST, NETWORK_PREFIXES) {
             violations.push(format!(
                 "package `{pkg}` depends on networking crate `{krate}`"
             ));
@@ -194,17 +238,24 @@ fn check_offline(cargo: &OsStr, root: &Path) -> Result<()> {
 
 /// Parse `cargo tree --prefix none --format "{p}"` output (lines like
 /// `name v1.2.3 (/path)` or `name v1.2.3 (*)`) and return the sorted, deduplicated crate
-/// names that are in `denylist`.
-fn denied_crates(tree_output: &str, denylist: &[&str]) -> Vec<String> {
+/// names that are in `denylist` or match one of the name `prefixes`.
+fn denied_crates(tree_output: &str, denylist: &[&str], prefixes: &[&str]) -> Vec<String> {
     let mut found: Vec<String> = tree_output
         .lines()
         .filter_map(|l| l.split_whitespace().next())
-        .filter(|name| denylist.contains(name))
+        .filter(|name| denylist.contains(name) || has_denied_prefix(name, prefixes))
         .map(str::to_owned)
         .collect();
     found.sort();
     found.dedup();
     found
+}
+
+fn has_denied_prefix(name: &str, prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|p| {
+        name.strip_prefix(p)
+            .is_some_and(|rest| p.ends_with('-') || rest.is_empty() || rest.starts_with(['-', '_']))
+    })
 }
 
 fn check_windows_prereqs(root: &Path) -> Result<()> {
@@ -272,7 +323,7 @@ hyper v1.4.0 (*)
     #[test]
     fn finds_denied_crates_exactly() {
         assert_eq!(
-            denied_crates(SAMPLE, NETWORK_DENYLIST),
+            denied_crates(SAMPLE, NETWORK_DENYLIST, NETWORK_PREFIXES),
             ["h2", "hyper", "hyper-util", "rustls", "ureq"]
         );
     }
@@ -280,7 +331,51 @@ hyper v1.4.0 (*)
     #[test]
     fn clean_tree_has_no_matches() {
         let clean = "app v0.1.0 (/x)\nrusqlite v0.43.0\neframe v0.38.0\n\n";
-        assert!(denied_crates(clean, NETWORK_DENYLIST).is_empty());
-        assert!(denied_crates("", NETWORK_DENYLIST).is_empty());
+        assert!(denied_crates(clean, NETWORK_DENYLIST, NETWORK_PREFIXES).is_empty());
+        assert!(denied_crates("", NETWORK_DENYLIST, NETWORK_PREFIXES).is_empty());
+    }
+
+    #[test]
+    fn finds_crates_missing_from_the_exact_list() {
+        let tree = "\
+minreq v2.12.0
+tiny_http v0.12.0
+hyper-rustls v0.27.0
+tokio-native-tls v0.3.1
+rustls-pemfile v2.0.0
+rustls-webpki v0.103.0
+ureq-proto v0.4.0
+curl-sys v0.4.0
+";
+        assert_eq!(
+            denied_crates(tree, NETWORK_DENYLIST, NETWORK_PREFIXES),
+            [
+                "curl-sys",
+                "hyper-rustls",
+                "minreq",
+                "rustls-pemfile",
+                "rustls-webpki",
+                "tiny_http",
+                "tokio-native-tls",
+                "ureq-proto"
+            ]
+        );
+    }
+
+    #[test]
+    fn similar_names_and_plain_tokio_are_not_denied() {
+        // `tokio` is a wasm-only dependency of winit; `curly`/`hypertext`/`surface` are unrelated.
+        let tree = "tokio v1.54.1\ncurly v1\nhypertext v1\nsurface v1\nquick-xml v0.3\n";
+        assert_eq!(
+            denied_crates(tree, NETWORK_DENYLIST, NETWORK_PREFIXES),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn cargo_steps_are_locked() {
+        for step in STEPS.iter().filter(|s| s.args[0] != "fmt") {
+            assert!(step.args.contains(&"--locked"), "{}", step.name);
+        }
     }
 }

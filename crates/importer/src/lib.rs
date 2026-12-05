@@ -27,8 +27,14 @@
 //! index stores hashes, not key copies; tags are interned; indexes are created before the
 //! load (see [`writer::Writer::create`]).
 //!
-//! On any error or cancel the `.tmp` is removed and an existing `out` is untouched.
-//! The result is deterministic: no timestamps or durations are written, ids follow sort order.
+//! On any error or cancel the `.tmp` is removed and an existing `out` is untouched. An import
+//! that produced no entries at all, or none for a language the dump has lines for (an empty
+//! gzip, every line failing to parse, a changed field), is [`Error::EmptyInput`], never a
+//! silently empty dictionary. The finished `.tmp` is fsynced before the rename, and on Unix the
+//! directory after it, so a power cut cannot leave `out` pointing at unwritten pages.
+//! The result is deterministic: no durations are written and ids follow sort order. The one
+//! timestamp, `meta.built_at` (Unix seconds), is `SOURCE_DATE_EPOCH`, else the wall clock,
+//! unless [`ImportOptions::built_at`] fixes it.
 
 mod en;
 mod es;
@@ -61,6 +67,9 @@ pub struct ImportOptions {
     pub data_dir: PathBuf,
     /// The final `dict.db` path. Written via `<out>.tmp` and an atomic rename.
     pub out: PathBuf,
+    /// `meta.built_at` (Unix seconds). `None`: `SOURCE_DATE_EPOCH` if set, else the wall
+    /// clock. Set it to make two imports byte-identical.
+    pub built_at: Option<u64>,
 }
 
 /// The import phase a [`Progress`] report belongs to.
@@ -118,6 +127,17 @@ pub enum Error {
     Sqlite(#[from] rusqlite::Error),
     #[error(transparent)]
     Core(#[from] dict_core::Error),
+    /// The dump produced no entries at all (`lang: None`), or none for a language it has
+    /// `lines` for. Nothing was changed.
+    #[error(
+        "{path}: no {} entries could be imported from {lines} lines",
+        lang.unwrap_or("dictionary")
+    )]
+    EmptyInput {
+        path: PathBuf,
+        lang: Option<&'static str>,
+        lines: u64,
+    },
 }
 
 impl Error {
@@ -197,9 +217,40 @@ pub fn import(
     if cancel.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
     }
+    // The writer runs without journal or fsync: flush the pages to disk before the rename
+    // makes them `out`, or a power cut could leave `out` zero-length or garbage.
+    sync_file(&tmp)?;
     std::fs::rename(&tmp, &opts.out).map_err(|e| Error::io(&opts.out, e))?;
     guard.0 = None;
+    sync_parent_dir(&opts.out);
     Ok(stats)
+}
+
+/// `fsync` of a finished file. Opened for writing: Windows' `FlushFileBuffers` needs write
+/// access.
+fn sync_file(path: &Path) -> Result<(), Error> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| Error::io(path, e))
+}
+
+/// Makes a rename into `path`'s directory durable (Unix; Windows has no directory fsync and
+/// NTFS journals the rename). Best effort: the rename already happened, so a failure here is
+/// not an import error.
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        let _ = File::open(dir).and_then(|d| d.sync_all());
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// Removes the `.tmp` file on every early return (error or cancel).
@@ -257,7 +308,8 @@ fn run(
         return Err(Error::Cancelled);
     }
     let path = opts.data_dir.join(&kaikki.file);
-    stats.lines_read = stream_kaikki(
+    let lang_lines;
+    (stats.lines_read, lang_lines) = stream_kaikki(
         &path,
         &mut store,
         oewn.as_ref(),
@@ -284,6 +336,7 @@ fn run(
     if cancel.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
     }
+    check_not_empty(&path, stats.lines_read, &lang_lines, &model)?;
 
     // Entries (and their senses, translations, relations) first, then drop them; only then
     // build and sort the `forms` rows, so the two never peak together.
@@ -312,9 +365,50 @@ fn run(
     stats.counters = counters;
     let mut meta = stats.meta_rows();
     meta.extend(source_rows);
+    if let Some(t) = opts.built_at {
+        meta.push(("built_at".to_owned(), t.to_string()));
+    }
     w.insert_meta(&meta)?;
     w.finish()?;
     Ok(stats)
+}
+
+/// Lines of the dump per handled language (by their top-level `lang_code`).
+#[derive(Debug, Default)]
+struct LangLines {
+    es: u64,
+    en: u64,
+}
+
+/// [`Error::EmptyInput`] if nothing at all is left to write, or a language that has lines in
+/// the dump produced no entry (e.g. every one of them failed to parse).
+fn check_not_empty(
+    path: &Path,
+    lines_read: u64,
+    lang_lines: &LangLines,
+    model: &store::Finalized,
+) -> Result<(), Error> {
+    let written = |lang: &str| {
+        model
+            .order
+            .iter()
+            .filter(|&&i| model.entries[i as usize].lang == lang)
+            .count()
+    };
+    let empty = |lang, lines| Error::EmptyInput {
+        path: path.to_owned(),
+        lang,
+        lines,
+    };
+    if model.order.is_empty() {
+        return Err(empty(None, lines_read));
+    }
+    for (lang, lines) in [(es::LANG, lang_lines.es), (en::LANG, lang_lines.en)] {
+        if lines > 0 && written(lang) == 0 {
+            return Err(empty(Some(lang), lines));
+        }
+    }
+    Ok(())
 }
 
 /// Counts bytes read from the compressed file, for progress.
@@ -331,7 +425,8 @@ impl<R: Read> Read for Counting<R> {
     }
 }
 
-/// Streams the kaikki file line by line into the handlers. Returns the number of lines read.
+/// Streams the kaikki file line by line into the handlers. Returns the number of lines read,
+/// in all and per language.
 fn stream_kaikki(
     path: &Path,
     store: &mut Store,
@@ -340,7 +435,7 @@ fn stream_kaikki(
     counters: &mut Counters,
     progress: &mut dyn FnMut(Progress),
     cancel: &AtomicBool,
-) -> Result<u64, Error> {
+) -> Result<(u64, LangLines), Error> {
     let file = File::open(path).map_err(|e| Error::io(path, e))?;
     let bytes_total = file.metadata().map(|m| m.len()).unwrap_or(0);
     let counting = Counting { inner: file, n: 0 };
@@ -348,6 +443,7 @@ fn stream_kaikki(
     let mut reader = BufReader::with_capacity(1 << 20, gz);
     let mut line: Vec<u8> = Vec::with_capacity(1 << 16);
     let mut n = 0u64;
+    let mut lang_lines = LangLines::default();
     let report = |n: u64, reader: &BufReader<MultiGzDecoder<BufReader<Counting<File>>>>| Progress {
         phase: Phase::Reading,
         lines_read: n,
@@ -369,7 +465,7 @@ fn stream_kaikki(
             break;
         }
         n += 1;
-        if let Some(reason) = handle_line(&line, store, oewn, counters) {
+        if let Some(reason) = handle_line(&line, store, oewn, counters, &mut lang_lines) {
             bump(skipped, reason);
         }
         if n.is_multiple_of(LINE_CHUNK) {
@@ -380,7 +476,7 @@ fn stream_kaikki(
         }
     }
     progress(report(n, &reader));
-    Ok(n)
+    Ok((n, lang_lines))
 }
 
 /// Dispatches one line to its language handler. Returns why it was skipped, if it was.
@@ -389,6 +485,7 @@ fn handle_line(
     store: &mut Store,
     oewn: Option<&oewn::Oewn>,
     counters: &mut Counters,
+    lang_lines: &mut LangLines,
 ) -> Option<&'static str> {
     let line = line.trim_ascii();
     if line.is_empty() {
@@ -398,15 +495,133 @@ fn handle_line(
         return Some("parse_error");
     };
     match probe.lang_code.as_deref() {
-        Some(es::LANG) => match serde_json::from_slice::<kaikki::RawEntry>(line) {
-            Ok(entry) => es::handle(entry, store, counters),
-            Err(_) => Some("parse_error"),
-        },
-        Some(en::LANG) => match serde_json::from_slice::<kaikki::RawEntry>(line) {
-            Ok(entry) => en::handle(entry, store, oewn, counters),
-            Err(_) => Some("parse_error"),
-        },
+        Some(es::LANG) => {
+            lang_lines.es += 1;
+            match serde_json::from_slice::<kaikki::RawEntry>(line) {
+                Ok(entry) => es::handle(entry, store, counters),
+                Err(_) => Some("parse_error"),
+            }
+        }
+        Some(en::LANG) => {
+            lang_lines.en += 1;
+            match serde_json::from_slice::<kaikki::RawEntry>(line) {
+                Ok(entry) => en::handle(entry, store, oewn, counters),
+                Err(_) => Some("parse_error"),
+            }
+        }
         None => Some("no_lang_code"),
         Some(_) => Some("unhandled_lang"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A scratch data dir, removed on drop (also when the test panics).
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(tag: &str) -> Dir {
+            let d =
+                std::env::temp_dir().join(format!("importer-unit-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            Dir(d)
+        }
+
+        fn opts(&self) -> ImportOptions {
+            ImportOptions {
+                data_dir: self.0.clone(),
+                out: self.0.join("dict.db"),
+                built_at: None,
+            }
+        }
+
+        fn write_kaikki(&self, lines: Vec<String>) {
+            let path = self.0.join(sources::source(sources::KAIKKI_ID).file);
+            fixtures::kaikki::write_jsonl_gz(lines, &path).unwrap();
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn run(dir: &Dir) -> Result<ImportStats, Error> {
+        import(&dir.opts(), &mut |_| {}, &AtomicBool::new(false))
+    }
+
+    fn assert_untouched(dir: &Dir) {
+        let o = dir.opts();
+        assert_eq!(std::fs::read(&o.out).unwrap(), b"old");
+        assert!(!tmp_path(&o.out).exists(), "tmp left behind");
+    }
+
+    #[test]
+    fn empty_dump_is_an_error_and_keeps_old_db() {
+        let dir = Dir::new("empty");
+        dir.write_kaikki(Vec::new());
+        std::fs::write(dir.opts().out, b"old").unwrap();
+        let r = run(&dir);
+        assert!(
+            matches!(
+                r,
+                Err(Error::EmptyInput {
+                    lang: None,
+                    lines: 0,
+                    ..
+                })
+            ),
+            "{r:?}"
+        );
+        assert_untouched(&dir);
+    }
+
+    #[test]
+    fn unparsable_lines_only_is_an_error() {
+        let dir = Dir::new("unparsable");
+        dir.write_kaikki(vec!["{not json".into(), "[1, 2]".into()]);
+        std::fs::write(dir.opts().out, b"old").unwrap();
+        let r = run(&dir);
+        assert!(
+            matches!(
+                r,
+                Err(Error::EmptyInput {
+                    lang: None,
+                    lines: 2,
+                    ..
+                })
+            ),
+            "{r:?}"
+        );
+        assert_untouched(&dir);
+    }
+
+    #[test]
+    fn a_language_with_lines_but_no_entries_is_an_error() {
+        let dir = Dir::new("no-es");
+        // English entries come from WordNet; the Spanish line has the language code but a
+        // shape the parser rejects, so it yields nothing.
+        let oewn = dir.0.join(sources::source(sources::OEWN_ID).file);
+        fixtures::wordnet::write_xml_gz(&fixtures::wordnet::oewn_corpus(), &oewn).unwrap();
+        dir.write_kaikki(vec![
+            r#"{"lang_code": "es", "word": "perro", "senses": "not a list"}"#.into(),
+        ]);
+        std::fs::write(dir.opts().out, b"old").unwrap();
+        let r = run(&dir);
+        match r {
+            Err(
+                e @ Error::EmptyInput {
+                    lang: Some("es"),
+                    lines: 1,
+                    ..
+                },
+            ) => assert!(e.to_string().contains("no es entries"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+        assert_untouched(&dir);
     }
 }

@@ -625,11 +625,27 @@ mod tests {
         }
     }
 
-    fn tmp_dir(tag: &str) -> PathBuf {
+    /// A temp dir removed on drop, so a failing test does not leak it.
+    struct TmpDir(PathBuf);
+
+    impl std::ops::Deref for TmpDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TmpDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn tmp_dir(tag: &str) -> TmpDir {
         let d = std::env::temp_dir().join(format!("updater-fetch-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
-        d
+        TmpDir(d)
     }
 
     /// [`fetch_source`] without progress or cancel.
@@ -678,7 +694,6 @@ mod tests {
         assert_eq!(entry.bytes, data.len() as u64);
         assert_eq!(entry.upstream_bytes, data.len() as u64);
         assert!(entry.lines_kept.is_none());
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -713,7 +728,6 @@ mod tests {
             .read_to_string(&mut text)
             .unwrap();
         assert_eq!(text, "{\"lang_code\":\"es\",\"word\":\"a\"}\n");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -730,7 +744,6 @@ mod tests {
         assert!(err.is_err());
         assert!(!dir.join("out.gz.part").exists());
         assert!(!dir.join("out.gz").exists());
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -756,7 +769,6 @@ mod tests {
         assert!(!hook_ran);
         assert!(!dir.join("out.gz.part").exists());
         assert_eq!(fs::read(dir.join("out.gz")).unwrap(), b"old");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -775,7 +787,6 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, Error::Truncated { .. }), "{err}");
         assert!(!dir.join("out.gz.part").exists());
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -790,7 +801,6 @@ mod tests {
         assert!(res.is_err());
         assert!(!dir.join("out.bin.part").exists());
         assert_eq!(fs::read(dir.join("out.bin")).unwrap(), b"old");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -801,7 +811,6 @@ mod tests {
         let res = fetch(&source("o", Some("nope")), Some(&src), &dir, || Ok(()));
         assert!(matches!(res, Err(Error::Sources(_))), "{res:?}");
         assert!(!dir.join("o.part").exists());
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -809,7 +818,6 @@ mod tests {
         let dir = tmp_dir("missing");
         let res = fetch(&source("o", None), Some(&dir.join("nope")), &dir, || Ok(()));
         assert!(matches!(res, Err(Error::Io { .. })), "{res:?}");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -835,7 +843,6 @@ mod tests {
         assert_eq!(reports, 1);
         assert!(!dir.join("out.bin.part").exists());
         assert!(!dir.join("out.bin").exists());
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -858,7 +865,6 @@ mod tests {
         assert_eq!(seen.last(), Some(&size));
         assert!(seen.windows(2).all(|w| w[0] <= w[1]));
         assert!(seen.len() >= 4, "{seen:?}");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

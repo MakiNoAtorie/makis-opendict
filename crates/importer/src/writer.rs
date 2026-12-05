@@ -47,6 +47,26 @@ impl Ticker<'_> {
     }
 }
 
+/// `meta` key of the build time (read by the app's About screen).
+pub(crate) const BUILT_AT: &str = "built_at";
+
+/// The `built_at` value: the current Unix time in seconds, as a decimal string.
+/// `SOURCE_DATE_EPOCH` (the reproducible-builds convention), when set to an integer, replaces
+/// the clock, so two imports of the same inputs can still give byte-identical DBs.
+fn built_at() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    built_at_value(std::env::var("SOURCE_DATE_EPOCH").ok().as_deref(), now)
+}
+
+fn built_at_value(source_date_epoch: Option<&str>, now: u64) -> String {
+    source_date_epoch
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(now)
+        .to_string()
+}
+
 /// Row counts per table, in table order.
 pub(crate) type RowCounts = Vec<(&'static str, u64)>;
 
@@ -271,12 +291,16 @@ impl<'a> Writer<'a> {
         ])
     }
 
+    /// Inserts `rows`, plus `built_at` (see [`built_at`]) unless `rows` already has it.
     pub fn insert_meta(&mut self, rows: &[(String, String)]) -> Result<(), Error> {
         let tx = self.conn.unchecked_transaction()?;
         {
             let mut st = tx.prepare("INSERT INTO meta(key, value) VALUES (?1, ?2)")?;
             for (k, v) in rows {
                 st.execute(params![k, v])?;
+            }
+            if !rows.iter().any(|(k, _)| k == BUILT_AT) {
+                st.execute(params![BUILT_AT, built_at()])?;
             }
         }
         tx.commit()?;
@@ -299,5 +323,69 @@ impl<'a> Writer<'a> {
         self.ticker.check(Phase::Vacuum)?;
         self.conn.close().map_err(|(_, e)| Error::Sqlite(e))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A scratch DB path, removed on drop.
+    struct TmpDb(std::path::PathBuf);
+
+    impl Drop for TmpDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn meta_rows(name: &str, rows: &[(String, String)]) -> Vec<(String, String)> {
+        let db = TmpDb(
+            std::env::temp_dir().join(format!("importer-writer-{name}-{}.db", std::process::id())),
+        );
+        let _ = std::fs::remove_file(&db.0);
+        let mut progress = |_: Progress| {};
+        let cancel = AtomicBool::new(false);
+        let mut w = Writer::create(&db.0, &mut progress, &cancel).unwrap();
+        w.insert_meta(rows).unwrap();
+        let mut st = w
+            .conn
+            .prepare("SELECT key, value FROM meta ORDER BY key")
+            .unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn meta_gets_built_at() {
+        let rows = meta_rows("built-at", &[("stats.x".into(), "1".into())]);
+        let v = &rows
+            .iter()
+            .find(|(k, _)| k == BUILT_AT)
+            .expect("built_at")
+            .1;
+        let secs: u64 = v.parse().expect("decimal seconds");
+        assert!(secs > 1_700_000_000, "{secs}");
+        // A caller-provided value wins and is not duplicated.
+        let rows = meta_rows(
+            "built-at-given",
+            &[
+                ("built_at".into(), "123".into()),
+                ("stats.x".into(), "1".into()),
+            ],
+        );
+        let built: Vec<_> = rows.iter().filter(|(k, _)| k == BUILT_AT).collect();
+        assert_eq!(built, [&("built_at".to_owned(), "123".to_owned())]);
+    }
+
+    #[test]
+    fn built_at_honours_source_date_epoch() {
+        assert_eq!(built_at_value(None, 42), "42");
+        assert_eq!(built_at_value(Some("1700000000"), 42), "1700000000");
+        assert_eq!(built_at_value(Some(" 7\n"), 42), "7");
+        assert_eq!(built_at_value(Some("yesterday"), 42), "42");
+        assert_eq!(built_at_value(Some("-1"), 42), "42");
     }
 }

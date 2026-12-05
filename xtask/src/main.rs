@@ -1,10 +1,11 @@
-//! Dev tasks: `cargo xtask ci`, `cargo xtask fetch`, `cargo xtask bench`, `cargo xtask gui-bench`.
+//! Dev tasks: `cargo xtask ci`, `cargo xtask fetch`, `cargo xtask bench`, `cargo xtask gui-bench`, `cargo xtask smoke`.
 
 mod bench;
 mod ci;
 mod fetch;
 mod gen_fixtures;
 mod gui_bench;
+mod smoke;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -31,6 +32,8 @@ enum Command {
     Bench(bench::BenchArgs),
     /// Measure the GUI's cold start and idle memory (release build of `app` required).
     GuiBench(gui_bench::GuiBenchArgs),
+    /// Opt-in smoke test: import a 1% sample of the real dumps and check a few lookups.
+    Smoke(smoke::SmokeArgs),
 }
 
 /// The workspace root, derived from this crate's manifest dir (not the cwd).
@@ -51,6 +54,7 @@ fn run() -> Result<()> {
         Command::GenFixtures(args) => gen_fixtures::run(&args),
         Command::Bench(args) => bench::run(&root, &args),
         Command::GuiBench(args) => gui_bench::run(&root, &args),
+        Command::Smoke(args) => smoke::run(&root, &args),
     }
 }
 

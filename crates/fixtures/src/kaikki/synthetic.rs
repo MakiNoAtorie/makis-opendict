@@ -323,7 +323,7 @@ impl SpanishGen {
                 Pos::Adj => stem + "o",
             };
             if rng.chance(100) {
-                // Two etymologies of the same word (the second as the same or another POS).
+                // Two etymologies of the same word (both as the same POS).
                 self.pending
                     .push_back(lemma_entry(rng, &word, pos, Some(1)).build());
                 self.pending
@@ -405,16 +405,34 @@ const EN_SYNONYMS: [&str; 12] = [
     "quick", "lasting", "plain", "broad", "gentle", "swift", "ample", "mild", "stout", "keen",
     "calm", "bold",
 ];
-/// (description, tags) for English form-only entries, and the suffix that makes the form.
-const EN_FORMS: [(&str, &[&str], &str); 3] = [
-    ("plural of", &["plural"], "s"),
+/// (description, tags, suffix) for English form-only entries, by the POS of the lemma.
+type EnForm = (&'static str, &'static [&'static str], &'static str);
+const EN_NOUN_FORMS: [EnForm; 1] = [("plural of", &["plural"], "s")];
+const EN_VERB_FORMS: [EnForm; 3] = [
     (
         "simple past and past participle of",
         &["participle", "past"],
         "ed",
     ),
     ("present participle of", &["participle", "present"], "ing"),
+    (
+        "third-person singular simple present indicative of",
+        &["indicative", "present", "singular", "third-person"],
+        "s",
+    ),
 ];
+const EN_ADJ_FORMS: [EnForm; 2] = [
+    ("comparative of", &["comparative"], "er"),
+    ("superlative of", &["superlative"], "est"),
+];
+
+fn en_forms(pos: Pos) -> &'static [EnForm] {
+    match pos {
+        Pos::Noun => &EN_NOUN_FORMS,
+        Pos::Verb => &EN_VERB_FORMS,
+        Pos::Adj => &EN_ADJ_FORMS,
+    }
+}
 
 #[derive(Clone)]
 struct EnLemma {
@@ -497,16 +515,20 @@ fn en_lemma_entry(
         e = e.ipa(&format!("/{word}/"));
     }
     let has_tr = with_data && rng.chance(370);
-    let has_syn = with_data && (rng.chance(810) || !has_tr);
+    let has_syn = with_data && (rng.chance(500) || !has_tr);
     let n = if rng.chance(450) { 1 } else { 1 + rng.below(3) };
+    // Whether any syn/ant item was added: a lemma with `has_syn` must end up with one.
+    let mut has_rel = false;
     for _ in 0..n {
         let phrase = en_phrase(rng, pos);
         let mut s = sense([en_gloss(pos, phrase)]);
         if has_syn && rng.chance(500) {
             s = s.synonym(related(rng.pick(&EN_SYNONYMS)));
+            has_rel = true;
         }
         if has_syn && rng.chance(150) {
             s = s.antonyms([format!("un{word}")]);
+            has_rel = true;
         }
         if has_tr {
             let label = en_label(rng, pos, phrase);
@@ -537,13 +559,18 @@ fn en_lemma_entry(
                 e.antonym(r)
             };
         }
+        has_rel = true;
+    }
+    if has_syn && !has_rel {
+        let source = format!("Thesaurus:{word}");
+        e = e.synonym(related(rng.pick(&EN_SYNONYMS)).source(&source));
     }
     e
 }
 
 fn en_form_entry(rng: &mut Rng, lemmas: &[EnLemma]) -> EntryBuilder {
     let target = rng.pick(lemmas);
-    let (desc, tags, suffix) = *rng.pick(&EN_FORMS);
+    let (desc, tags, suffix) = *rng.pick(en_forms(target.pos));
     let word = format!("{}{suffix}", target.word);
     let mut e = entry("en", &word, target.pos.name()).head_template("head", &word);
     e = e.sense(
@@ -678,6 +705,37 @@ mod tests {
                 .any(|k| v[k].as_array().is_some_and(|a| !a.is_empty()))
         };
         at(e) || e["senses"].as_array().unwrap().iter().any(at)
+    }
+
+    #[test]
+    fn english_forms_fit_the_pos_of_the_lemma() {
+        let v = synthetic_english(3000, 8);
+        let mut seen = 0;
+        for e in v.iter().filter(|e| is_form_only(e)) {
+            let pos = match e["pos"].as_str().unwrap() {
+                "noun" => Pos::Noun,
+                "verb" => Pos::Verb,
+                _ => Pos::Adj,
+            };
+            let gloss = e["senses"][0]["glosses"][0].as_str().unwrap();
+            assert!(
+                en_forms(pos).iter().any(|(d, _, _)| gloss.starts_with(d)),
+                "{} {gloss}",
+                e["pos"]
+            );
+            seen += 1;
+        }
+        assert!(seen > 500);
+    }
+
+    #[test]
+    fn english_lemmas_with_data_have_some() {
+        for seed in 0..300 {
+            let mut rng = Rng(seed);
+            let pos = *rng.pick(&[Pos::Noun, Pos::Verb, Pos::Adj]);
+            let e = en_lemma_entry(&mut rng, "word", pos, None, true).build();
+            assert!(has_translations(&e) || has_syn_ant(&e), "seed {seed}");
+        }
     }
 
     #[test]

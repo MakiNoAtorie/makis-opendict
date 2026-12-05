@@ -1034,13 +1034,30 @@ mod tests {
         assert_eq!(at(4_102_444_799), "2099-12-31T23:59:59Z");
     }
 
+    /// A scratch directory under the system temp dir, removed on drop (also when a test panics).
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("xtask-bench-{}-{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// A tiny but complete dictionary: 300 Spanish and 300 English entries, half of them with
     /// diacritics, each with a few forms.
-    fn fixture_db(name: &str) -> (PathBuf, Dict) {
-        let dir = std::env::temp_dir().join(format!("xtask-bench-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("dict.db");
+    fn fixture_db(name: &str) -> (TempDir, Dict) {
+        let dir = TempDir::new(name);
+        let path = dir.0.join("dict.db");
         {
             let conn = rusqlite::Connection::open(&path).unwrap();
             dict_core::create_dict_schema(&conn).unwrap();
@@ -1091,7 +1108,7 @@ mod tests {
 
     #[test]
     fn query_set_has_the_planned_composition_and_is_deterministic() {
-        let (dir, dict) = fixture_db("set");
+        let (_dir, dict) = fixture_db("set");
         let a = build_query_set(&dict, 1, &PLAN).unwrap();
         assert_eq!(a, build_query_set(&dict, 1, &PLAN).unwrap());
         assert_ne!(a, build_query_set(&dict, 2, &PLAN).unwrap());
@@ -1154,18 +1171,15 @@ mod tests {
         assert!(db_identity(&dict).unwrap().starts_with("bytes="));
         let tsv = queries_tsv(&[(Metric::Lookup, &m.queries)]);
         assert_eq!(tsv.lines().count(), 1001);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn append_writes_the_header_once() {
-        let dir = std::env::temp_dir().join(format!("xtask-bench-{}-csv", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let path = dir.join("nested").join("results.csv");
+        let dir = TempDir::new("csv");
+        let path = dir.0.join("nested").join("results.csv");
         append_csv(&path, &["one".into()]).unwrap();
         append_csv(&path, &["two".into()]).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert_eq!(text, format!("{CSV_HEADER}\none\ntwo\n"));
-        let _ = fs::remove_dir_all(dir);
     }
 }

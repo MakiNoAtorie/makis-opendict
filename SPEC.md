@@ -70,10 +70,10 @@ data/
 - `importer` is a library plus a thin CLI binary, so the app can run the same import in-process for an update (checkpoint 7).
 - `importer` reads the raw dumps by **streaming**, one JSONL line at a time and the XML as a stream. It never loads a whole file into memory, so peak RSS stays under 1 GB even on the English dump.
   - It writes to `dict.db.tmp`, then runs `ANALYZE`, FTS `optimize` and `VACUUM`, and then renames the file atomically to `dict.db`.
-  - The result is deterministic: the same inputs give an identical DB. Rows are inserted in sorted order.
+  - The result is deterministic: the same inputs give an identical DB. Rows are inserted in sorted order. The one exception is `meta.built_at`, the build time in Unix seconds (`SOURCE_DATE_EPOCH` if set, or a value passed by the caller), which About shows as "Built". **[decision, final review]**
   - It prints import stats (rows per table, skipped lines and their reasons) and writes them to `meta`.
 - `app` opens `dict.db` with `SQLITE_OPEN_READ_ONLY` and the URI flag `immutable=1`. That creates no `-wal`/`-shm` files and works from read-only bundle locations.
-- **DB location [decision]:** the app looks for the DB in this order: the `--db <path>` flag, the `OPENDICT_DB` environment variable, the platform data dir (`directories`, project `makis-opendict`, local data dir), and a file next to the executable (on macOS inside a `.app` bundle, also the folder that contains the `.app`, since the executable sits in `Contents/MacOS`). An explicit `--db` or `OPENDICT_DB` is authoritative: if it is set, nothing else is tried, so a typo can't silently open a different DB. If no DB is found, the app shows a screen that explains how to build or obtain one.
+- **DB location [decision]:** the app looks for the DB in this order: the `--db <path>` flag, the `OPENDICT_DB` environment variable, the platform data dir (`directories`, project `makis-opendict`, local data dir), and a file next to the executable (on macOS inside a `.app` bundle, also the folder that contains the `.app`, since the executable sits in `Contents/MacOS`). An explicit `--db` or `OPENDICT_DB` is authoritative: if it is set, nothing else is tried, so a typo can't silently open a different DB. A `--db` given with no value or an empty value counts as set, and is an error rather than being ignored. If no DB is found, the app shows a screen that explains how to build or obtain one.
 - **Schema versioning:** `meta.schema_version` is an integer. The app refuses an incompatible DB and says so clearly.
 - **User DB:** `user.db` lives in the platform config/data dir. It is opened read-write and keeps its own migrations.
 
@@ -83,7 +83,7 @@ The authoritative DDL is `dict_core::schema` (`DICT_TABLES` + `DICT_INDEXES`). T
 
 ```sql
 -- dict.db
-meta(key TEXT PRIMARY KEY, value TEXT);              -- schema_version, sources, dump dates, stats
+meta(key TEXT PRIMARY KEY, value TEXT);              -- schema_version, sources, dump dates, stats, built_at
 entries(id INTEGER PRIMARY KEY, lang TEXT,           -- 'es' | 'en'
         word TEXT, word_fold TEXT, pos TEXT,
         etym_no INTEGER NOT NULL DEFAULT 0,           -- 0 = no etymology number
@@ -115,7 +115,7 @@ history(id INTEGER PRIMARY KEY, query TEXT, direction TEXT, lang TEXT, word TEXT
 favorites(lang TEXT, word TEXT, pos TEXT, added_ts INTEGER, PRIMARY KEY(lang, word, pos));
 ```
 
-- Favorites and history are keyed by **(lang, word, pos)**, not by entry id. Entry ids change on every rebuild, and favorites have to survive one.
+- Favorites and history are keyed by **(lang, word, pos)**, not by entry id. Entry ids change on every rebuild, and favorites have to survive one. **[decision, final review]** So they don't tell etymologies apart: entries of one word and POS share one favorite, and a History or Favorites item opens the first etymology. Only the in-session reselect after a DB update keeps the shown `etym_no`.
 - History is capped at 1,000 rows, with consecutive duplicates collapsed. **[decision]**
 
 ## Search semantics
@@ -141,7 +141,7 @@ favorites(lang TEXT, word TEXT, pos TEXT, added_ts INTEGER, PRIMARY KEY(lang, wo
 - **EN→ES:**
   - The primary source is the `translations` field of English entries, filtered to Spanish (`code == "es"`).
   - **Attaching translations to senses:** a translation's `sense` is a short translation-table label ("animal", "male canine", "contented, joyous"). It almost never equals a gloss: in the 2026-10-30 dump, 652 of 146,597 do. The importer matches labels to senses with a word-overlap score and an order constraint, because translation tables follow sense order (a monotonic alignment). A label with no confident match keeps `sense_id NULL`. The label is always stored, so the UI can show "animal: perro" either way. The same matching applies to Wiktionary synonyms that carry a `sense` label.
-  - The secondary source is the reverse index of ES→EN glosses (`source='gloss'`). It is shown below the primary results with less emphasis.
+  - The secondary source is the reverse index of ES→EN glosses (`source='gloss'`). It is shown below the primary results with less emphasis. When a query has no primary hits, the GUI and the CLI both show the first reverse hit's entry. **[decision, final review]**
 - **Merging duplicates:** the dedupe key is `(lang, word, pos, etym_no)` for entries. For translations and relations it is `(normalized term, sense)`. Synonyms from OEWN and from Wiktionary are unioned, and the `source` of each is kept.
 - **Direction toggle:** ES→EN / EN→ES / Synonyms. The last direction used is remembered. Words spelled the same in both languages (`once`, `red`, `sale`) follow the toggle; the app does not auto-detect the language.
 
@@ -225,7 +225,7 @@ favorites(lang TEXT, word TEXT, pos TEXT, added_ts INTEGER, PRIMARY KEY(lang, wo
      - A valid SQLite file with `user_version` 0 but unrelated tables at the `user.db` path would be migrated in place. Consider refusing a non-empty schema with `user_version` 0.
 7. **In-app database update.** An "Update database" button, which is the only way the app ever goes online.
    - The download and kaikki filter code moves from `xtask` into the `updater` crate. `xtask fetch` then calls `updater`.
-   - The button asks for confirmation and shows the download size (about 3 GB) and the expected time. The update then runs in the background with progress and can be cancelled: download → filter → import into `dict.db.tmp` in the platform data dir → atomic swap → reopen. The old DB stays in use until the swap. A failure or cancel leaves it untouched.
+   - The button asks for confirmation and shows the download size (about 3 GB) and the expected time. The update then runs in the background with progress and can be cancelled: download → filter → import into `dict.db.tmp` in the platform data dir → atomic swap → reopen. The old DB stays in use until the swap. A failure or cancel leaves it untouched. **[decision, final review]** Before the swap the new DB is opened and must have entries in both languages and translations in both directions; the import fails on an empty dump. The new file is fsynced before the rename. `<data dir>/update.lock` lets only one window update at a time; a second one is refused without touching anything.
    - On Windows, a rename over a `dict.db` that is still open fails. The app must close its connection before the swap and retry or reopen after it.
    - The downloaded dump is not kept: it is filtered while streaming, and the filtered file is deleted after the import.
    *Done when:* the update completes on macOS and Windows with the real sources, peak RSS during the update is under 1 GB, a cancel at any stage leaves the old DB working, and the offline CI check still passes (`updater` pruned).
@@ -239,7 +239,7 @@ All targets are measured on a reference machine, which is recorded in the CSV (e
 | Lookup | p95 < 10 ms | warm (DB pages cached; second run of the query set), full pipeline: fold → rank → load entry |
 | Autocomplete | p95 < 5 ms | prefix query returning the top 20 |
 | Cold start | < 300 ms | process spawn → first frame with the search box focused, after OS file cache warm-up |
-| Idle memory | < 120 MB | macOS `footprint` phys_footprint / Windows private working set, 10 s after start, one entry shown. **[decision, CP4 spike]** This is the total and includes GPU driver memory: on macOS an empty glow window already costs ~60 MB of driver memory (wgpu ~100 MB), so the original 50 MB was unreachable with egui. The spike measured 102–112 MB with no DB. |
+| Idle memory | < 120 MB | macOS `footprint` phys_footprint / Windows private working set, 10 s after start, one entry shown. Judged on the p95 of the runs, like cold start; `gui-bench` exits non-zero on a miss. **[decision, CP4 spike]** This is the total and includes GPU driver memory: on macOS an empty glow window already costs ~60 MB of driver memory (wgpu ~100 MB), so the original 50 MB was unreachable with egui. The spike measured 102–112 MB with no DB. |
 | Import | < 15 min | full rebuild from all raw dumps |
 
 - SQLite settings in the app: `cache_size` of about 8 MB, `mmap_size=0` (so the memory measurement stays honest), `temp_store=memory`.
@@ -250,7 +250,7 @@ All targets are measured on a reference machine, which is recorded in the CSV (e
 - Fixture JSONL and WN-LMF files are produced by **generators** in `xtask` and `dict-core` test helpers, not written by hand. They cover the kaikki quirks: `form_of` entries, multiple etymologies, translations without a `sense`, missing fields, and unknown fields that must be ignored.
 - Golden tests for search ranking run against a small generated DB.
 - Property tests (`proptest`) for folding: folding is idempotent, and its output never contains combining marks.
-- A smoke test that does an import, then a query, then checks the result, running against a 1% sample of the real dumps. It is opt-in (`cargo xtask smoke`) and is not part of `cargo xtask ci`, because it needs the downloaded dumps.
+- A smoke test that does an import, then a query, then checks the result, running against a 1% sample of the real dumps. It is opt-in (`cargo run --release -p xtask -- smoke`) and is not part of `cargo xtask ci`, because it needs the downloaded dumps.
 
 ## Packaging (v0 minimum)
 - macOS: an `.app` bundle, ad-hoc signed. Notarization is out of scope for v0.

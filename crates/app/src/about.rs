@@ -101,6 +101,28 @@ pub struct SourceView {
 pub struct AboutModel {
     pub sources: Vec<SourceView>,
     pub db_rows: Vec<(&'static str, String)>,
+    /// Whether a source is Wiktionary (via kaikki), which makes the DB share-alike.
+    pub has_wiktionary: bool,
+}
+
+/// Whether `source` is Wiktionary (the English edition via kaikki.org / wiktextract).
+fn is_wiktionary(source: &dict_core::SourceInfo) -> bool {
+    let has = |s: Option<&str>| {
+        s.is_some_and(|s| {
+            let s = s.to_ascii_lowercase();
+            s.contains("wiktionary") || s.contains("kaikki")
+        })
+    };
+    has(Some(&source.id)) || has(source.name()) || has(source.url()) || has(source.homepage())
+}
+
+/// The "Built" row: the importer's `built_at` meta key (Unix seconds) when present, else the
+/// file's modification time, labelled as what it is.
+fn built_row(built_at: Option<&str>, mtime: Option<i64>) -> Option<(&'static str, String)> {
+    match built_at.and_then(|v| v.trim().parse::<i64>().ok()) {
+        Some(t) => Some(("Built", ymd(t))),
+        None => mtime.map(|t| ("File modified", ymd(t))),
+    }
 }
 
 /// `YYYY-MM-DD` (UTC) of Unix seconds.
@@ -135,8 +157,9 @@ impl AboutModel {
     /// Reads the `meta` of `dict` and the DB file's modification time (once).
     pub fn build(dict: &Dict) -> Self {
         let meta = dict.meta();
-        let sources = meta
-            .sources()
+        let source_infos = meta.sources();
+        let has_wiktionary = source_infos.iter().any(is_wiktionary);
+        let sources = source_infos
             .into_iter()
             .map(|s| {
                 let mut rows = Vec::new();
@@ -163,9 +186,7 @@ impl AboutModel {
             ("File", dict.path().display().to_string()),
             ("Schema version", meta.schema_version.to_string()),
         ];
-        if let Some(t) = modified_unix(dict.path()) {
-            db_rows.push(("Built", ymd(t)));
-        }
+        db_rows.extend(built_row(meta.get("built_at"), modified_unix(dict.path())));
         for (label, stat) in [
             ("Entries", "entries"),
             ("Senses", "senses"),
@@ -178,17 +199,22 @@ impl AboutModel {
                 db_rows.push((label, thousands(n)));
             }
         }
-        Self { sources, db_rows }
+        Self {
+            sources,
+            db_rows,
+            has_wiktionary,
+        }
     }
 }
 
-/// The Settings screen's "Dictionary" rows: the file, when it was built (its modification
-/// time, as on the About screen), its size and the sources' dump dates.
+/// The Settings screen's "Dictionary" rows: the file, when it was built (as on the About
+/// screen), its size and the sources' dump dates.
 pub fn dictionary_rows(dict: &Dict) -> Vec<(&'static str, String)> {
     let mut rows = vec![("File", dict.path().display().to_string())];
-    if let Some(t) = modified_unix(dict.path()) {
-        rows.push(("Built", ymd(t)));
-    }
+    rows.extend(built_row(
+        dict.meta().get("built_at"),
+        modified_unix(dict.path()),
+    ));
     if let Ok(m) = std::fs::metadata(dict.path()) {
         rows.push(("Size", crate::update::bytes_text(m.len())));
     }
@@ -260,10 +286,12 @@ fn body(ui: &mut Ui, model: Option<&AboutModel>, mac: bool) {
                 rows(ui, &format!("source-{i}"), &s.rows);
                 ui.add_space(6.0);
             }
-            ui.label(
-                "dict.db is derived from Wiktionary, so a distributed dict.db is licensed \
-                 CC BY-SA 4.0 (share-alike).",
-            );
+            if m.has_wiktionary {
+                ui.label(
+                    "dict.db is derived from Wiktionary, so a distributed dict.db is licensed \
+                     CC BY-SA 4.0 (share-alike).",
+                );
+            }
         }
         Some(_) => {
             ui.weak("This dict.db records no sources.");
@@ -356,7 +384,45 @@ mod tests {
             assert!(s.rows.iter().any(|(l, _)| *l == "License"), "{s:?}");
         }
         assert!(m.db_rows.iter().any(|(l, _)| *l == "Entries"), "{m:?}");
-        assert!(m.db_rows.iter().any(|(l, _)| *l == "Built"), "{m:?}");
+        // "Built" once the importer records `built_at`, else the file's mtime.
+        assert!(
+            m.db_rows
+                .iter()
+                .any(|(l, _)| *l == "Built" || *l == "File modified"),
+            "{m:?}"
+        );
+        assert!(m.has_wiktionary, "{m:?}");
+    }
+
+    #[test]
+    fn built_row_prefers_the_meta_key() {
+        let mtime = Some(1_796_471_229); // 2026-12-05
+        assert_eq!(
+            built_row(Some("951782400"), mtime),
+            Some(("Built", "2000-02-29".to_owned()))
+        );
+        for bad in [None, Some(""), Some("yesterday")] {
+            assert_eq!(
+                built_row(bad, mtime),
+                Some(("File modified", "2026-12-05".to_owned())),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(built_row(None, None), None);
+    }
+
+    #[test]
+    fn only_wiktionary_sources_trigger_the_share_alike_note() {
+        let source = |id: &str, name: &str| dict_core::SourceInfo {
+            id: id.to_owned(),
+            fields: [("name".to_owned(), name.to_owned())].into(),
+        };
+        assert!(is_wiktionary(&source(
+            "kaikki-raw",
+            "Wiktionary (English edition), extracted by kaikki.org"
+        )));
+        assert!(is_wiktionary(&source("x", "Wiktionary")));
+        assert!(!is_wiktionary(&source("oewn", "Open English WordNet 2025")));
     }
 
     /// The whole screen lays out headless (with every section open would be slow; closed is

@@ -10,6 +10,7 @@ publish.workspace = true
 # from the offline check of app/dict-cli/dict-core/importer.
 [dependencies]
 importer = { workspace = true }
+dict-core = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -20,7 +21,6 @@ sha2 = { workspace = true }
 
 [dev-dependencies]
 fixtures = { workspace = true }
-dict-core = { workspace = true }
 
 [lints]
 workspace = true

@@ -13,19 +13,22 @@
 //! Terms come from the last gloss element only (the specific meaning, not a heading):
 //! 1. drop bracketed parts, `(...)` and `[...]`, nesting-aware (an unclosed bracket drops the
 //!    rest);
-//! 2. split on `;` and `,`;
+//! 2. split on `;` and `,` (but not on a comma between two digits: `1,000`);
 //! 3. trim; strip trailing `.`, `:`, `!`, `?`; collapse inner whitespace;
-//! 4. strip a leading `to ` (verbs), then one leading article `a `/`an `/`the `;
+//! 4. strip a leading `to ` (verbs), then one leading article `a `/`an `/`the `, case
+//!    ignored (`To work`, `The sun`). Steps 3–4 are [`dict_core::reverse_term`], which the
+//!    query side also applies, so `to sing` finds the term `sing`;
 //! 5. keep the term if it is non-empty, has at most 3 words, and has none of `: " “ ” = …`
 //!    (those mark explanations or quoted material, not a translation);
-//! 6. deduplicate within the sense by `fold(term)`, keeping the first spelling.
+//! 6. deduplicate within the sense by the key `reverse_key(chunk)` (= `fold(term)`), keeping
+//!    the first spelling. The key is what `term_fold` stores.
 //!
 //! Skipped edge cases (accepted noise): descriptive glosses that happen to be ≤ 3 words
 //! ("used in plural"), proper nouns pulled out of place glosses ("a city, ..., Peru" gives
 //! `Peru`), "or" alternatives inside one chunk ("suit or match" stays one term), and
 //! case: the term keeps its spelling (`May`), only `term_fold` is lowercased.
 
-use dict_core::fold;
+use dict_core::{fold, reverse_key, reverse_term};
 
 /// The gloss string stored for a sense, or `None` if no element has text.
 pub(crate) fn sense_gloss(glosses: &[String]) -> Option<String> {
@@ -46,18 +49,46 @@ pub(crate) fn term_source(glosses: &[String]) -> Option<&str> {
     glosses.iter().map(|g| g.trim()).rfind(|g| !g.is_empty())
 }
 
-/// Short English terms extracted from a gloss: `(term, fold(term))`, deduplicated by fold.
+/// Short English terms extracted from a gloss: `(term, reverse_key(term))`, deduplicated by
+/// key.
 pub(crate) fn gloss_terms(gloss: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
-    for chunk in strip_brackets(gloss).split([';', ',']) {
+    for chunk in split_chunks(&strip_brackets(gloss)) {
         let Some(term) = clean_term(chunk) else {
             continue;
         };
-        let f = fold(&term);
+        let f = reverse_key(chunk);
+        debug_assert_eq!(f, fold(&term));
         if !out.iter().any(|(_, g)| *g == f) {
             out.push((term, f));
         }
     }
+    out
+}
+
+/// Splits on `;` and on `,`, except a comma with an ASCII digit on both sides (`1,000`).
+fn split_chunks(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut prev: Option<char> = None;
+    let mut it = s.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        let split = match c {
+            ';' => true,
+            ',' => {
+                let next = it.peek().map(|&(_, n)| n);
+                !(prev.is_some_and(|p| p.is_ascii_digit())
+                    && next.is_some_and(|n| n.is_ascii_digit()))
+            }
+            _ => false,
+        };
+        if split {
+            out.push(&s[start..i]);
+            start = i + c.len_utf8();
+        }
+        prev = Some(c);
+    }
+    out.push(&s[start..]);
     out
 }
 
@@ -76,23 +107,13 @@ fn strip_brackets(s: &str) -> String {
     out
 }
 
+/// The term of one chunk ([`reverse_term`]), if it passes the length and character filters.
 fn clean_term(chunk: &str) -> Option<String> {
-    let words: Vec<&str> = chunk
-        .trim()
-        .trim_end_matches(['.', ':', '!', '?'])
-        .split_whitespace()
-        .collect();
-    let mut words = words.as_slice();
-    if words.first() == Some(&"to") && words.len() > 1 {
-        words = &words[1..];
-    }
-    if matches!(words.first(), Some(&("a" | "an" | "the"))) && words.len() > 1 {
-        words = &words[1..];
-    }
-    if words.is_empty() || words.len() > 3 {
+    let term = reverse_term(chunk);
+    let n = term.split(' ').filter(|w| !w.is_empty()).count();
+    if n == 0 || n > 3 {
         return None;
     }
-    let term = words.join(" ");
     if term.contains([':', '"', '“', '”', '=', '…']) {
         return None;
     }
@@ -132,6 +153,26 @@ mod tests {
         // `to` / an article alone is a word, not a prefix
         assert_eq!(terms("to"), ["to"]);
         assert_eq!(terms("a"), ["a"]);
+    }
+
+    #[test]
+    fn prefixes_are_stripped_whatever_the_case() {
+        assert_eq!(terms("To work; The sun"), ["work", "sun"]);
+        assert_eq!(terms("An Apple, A dog"), ["Apple", "dog"]);
+        let t = gloss_terms("The Sun");
+        assert_eq!(t[0], ("Sun".to_owned(), "sun".to_owned()));
+        // Same key as the query side computes.
+        assert_eq!(t[0].1, dict_core::reverse_key("the sun"));
+        assert_eq!(terms("To"), ["To"]);
+    }
+
+    #[test]
+    fn commas_inside_numbers_do_not_split() {
+        assert_eq!(terms("number 1,000"), ["number 1,000"]);
+        assert_eq!(terms("1,000, thousand"), ["1,000", "thousand"]);
+        assert_eq!(terms("a,b"), ["a", "b"]);
+        assert_eq!(terms("1, 000"), ["1", "000"]);
+        assert_eq!(terms("x,1"), ["x", "1"]);
     }
 
     #[test]

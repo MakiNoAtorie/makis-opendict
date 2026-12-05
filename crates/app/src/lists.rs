@@ -1,7 +1,11 @@
 //! The History and Favorites lists of the left panel. Items are keyed by [`WordKey`]; each
 //! is resolved to an entry of the open `dict.db` (through `Dict::find_entries`) the first
 //! time it becomes visible. Items whose word is gone after a rebuild stay listed, greyed out
-//! and not clickable.
+//! and not clickable. A failed lookup is not remembered: the item is tried again next frame.
+//!
+//! The keyboard selection ([`ListSel`]) remembers the selected *item*, not a row index, so it
+//! stays on the same item when the list is reloaded (a new history row at the top, a removed
+//! favorite) and is gone when the item is.
 
 use dict_core::{Dict, Direction, EntryId, Favorite, HistoryItem, Lang, WordKey};
 use eframe::egui::{self, RichText, Sense, Ui, UiBuilder, WidgetInfo, accesskit};
@@ -42,8 +46,29 @@ pub struct ListItem {
     pub direction: Option<Direction>,
     /// The row text.
     pub text: String,
+    /// History: the row's id in `user.db` (two rows may have the same key and query).
+    /// Favorites: `None` (the key is unique).
+    row: Option<i64>,
     /// The entry it opens: `None` until resolved, then `Some(None)` if the word is gone.
+    /// A failed lookup leaves it `None`.
     target: Option<Option<EntryId>>,
+}
+
+/// What a [`ListItem`] opens in the open `dict.db`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Found(EntryId),
+    /// The word is not in this dictionary (a rebuilt `dict.db`).
+    Gone,
+    /// The lookup failed; it is tried again next time.
+    Failed,
+}
+
+/// What identifies a list item across reloads of the list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ItemId {
+    row: Option<i64>,
+    key: WordKey,
 }
 
 fn heading(k: &WordKey) -> String {
@@ -70,6 +95,7 @@ impl ListItem {
             query: h.query,
             direction: Some(h.direction),
             key: h.key,
+            row: Some(h.id),
             target: None,
         }
     }
@@ -80,13 +106,48 @@ impl ListItem {
             query: String::new(),
             direction: None,
             key: f.key,
+            row: None,
             target: None,
         }
     }
 
-    /// The entry this item opens in `dict` (resolved once, then cached).
+    /// The entry this item opens in `dict`, if it can be opened now.
     pub fn target(&mut self, dict: &Dict) -> Option<EntryId> {
-        *self.target.get_or_insert_with(|| resolve(dict, &self.key))
+        match self.resolve(dict) {
+            Target::Found(id) => Some(id),
+            Target::Gone | Target::Failed => None,
+        }
+    }
+
+    /// What this item opens in `dict`: found or gone are resolved once, then cached; a
+    /// failed lookup is not cached.
+    pub fn resolve(&mut self, dict: &Dict) -> Target {
+        self.resolve_with(|k| resolve(dict, k))
+    }
+
+    fn resolve_with(
+        &mut self,
+        lookup: impl FnOnce(&WordKey) -> Result<Option<EntryId>, dict_core::Error>,
+    ) -> Target {
+        let found = match self.target {
+            Some(t) => t,
+            None => match lookup(&self.key) {
+                Ok(t) => *self.target.insert(t),
+                Err(_) => return Target::Failed,
+            },
+        };
+        found.map_or(Target::Gone, Target::Found)
+    }
+
+    fn id(&self) -> ItemId {
+        ItemId {
+            row: self.row,
+            key: self.key.clone(),
+        }
+    }
+
+    fn is(&self, id: &ItemId) -> bool {
+        self.row == id.row && self.key == id.key
     }
 
     /// The search box text to reopen it with: the stored query, or the word.
@@ -99,17 +160,30 @@ impl ListItem {
     }
 }
 
-/// The keyboard selection of a History/Favorites list (↑/↓ move it, Enter opens it).
-#[derive(Debug, Default, Clone, Copy)]
+/// The keyboard selection of a History/Favorites list (↑/↓ move it, Enter opens it). It
+/// holds the selected item's identity, so it follows the item when the list is reloaded.
+#[derive(Debug, Default, Clone)]
 pub struct ListSel {
-    pub selected: Option<usize>,
+    selected: Option<ItemId>,
     scroll: ListScroll,
 }
 
 impl ListSel {
-    /// Moves the selection `by` items of `n` and scrolls it into view.
-    pub fn step(&mut self, n: usize, by: i32) {
-        self.selected = crate::keys::step(self.selected, n, by);
+    /// The row of the selected item in `items`, if it is there.
+    pub fn index(&self, items: &[ListItem]) -> Option<usize> {
+        let id = self.selected.as_ref()?;
+        items.iter().position(|it| it.is(id))
+    }
+
+    /// Selects row `i` of `items` (nothing if it is out of range).
+    pub fn select(&mut self, items: &[ListItem], i: Option<usize>) {
+        self.selected = i.and_then(|i| items.get(i)).map(ListItem::id);
+    }
+
+    /// Moves the selection `by` rows of `items` and scrolls it into view.
+    pub fn step(&mut self, items: &[ListItem], by: i32) {
+        let next = crate::keys::step(self.index(items), items.len(), by);
+        self.select(items, next);
         self.scroll.request();
     }
 }
@@ -132,7 +206,7 @@ pub fn show(
     let row_h = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
     let mut clicked = None;
     let n = items.len();
-    let selected = sel.selected.filter(|&s| s < n);
+    let selected = sel.index(items);
     ui.scope_builder(
         UiBuilder::new()
             .accessibility_label(label)
@@ -148,8 +222,8 @@ pub fn show(
                     .show_rows(ui, row_h, n, |ui, range| {
                         for i in range {
                             let item = &mut items[i];
-                            let present = item.target(dict).is_some();
-                            if row_ui(ui, item, i, present, selected == Some(i), row_h) {
+                            let target = item.resolve(dict);
+                            if row_ui(ui, item, i, target, selected == Some(i), row_h) {
                                 clicked = Some(i);
                             }
                         }
@@ -158,13 +232,14 @@ pub fn show(
         },
     );
     if clicked.is_some() {
-        sel.selected = clicked;
+        sel.select(items, clicked);
     }
     clicked
 }
 
 /// One row; returns true if it was clicked.
-fn row_ui(ui: &mut Ui, item: &ListItem, i: usize, present: bool, selected: bool, h: f32) -> bool {
+fn row_ui(ui: &mut Ui, item: &ListItem, i: usize, target: Target, selected: bool, h: f32) -> bool {
+    let present = matches!(target, Target::Found(_));
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), Sense::hover());
     let id = ui.scope_id().with(("item", i));
     let sense = if present {
@@ -199,14 +274,18 @@ fn row_ui(ui: &mut Ui, item: &ListItem, i: usize, present: bool, selected: bool,
             .selectable(false)
             .truncate(),
     );
-    let a11y = if present {
-        item.text.clone()
-    } else {
-        format!("{} (not in this dictionary)", item.text)
+    let why = match target {
+        Target::Found(_) => None,
+        Target::Gone => Some("not in this dictionary"),
+        Target::Failed => Some("could not be looked up"),
+    };
+    let a11y = match why {
+        None => item.text.clone(),
+        Some(why) => format!("{} ({why})", item.text),
     };
     resp.widget_info(|| WidgetInfo::selected(accesskit::Role::ListItem, present, selected, &a11y));
-    if !present {
-        resp.on_hover_text("not in this dictionary");
+    if let Some(why) = why {
+        resp.on_hover_text(why);
         return false;
     }
     resp.clicked()
@@ -250,6 +329,82 @@ mod tests {
         });
         assert_eq!(f.text, "dog (noun) · EN");
         assert_eq!((f.direction, f.reopen_query()), (None, "dog".to_owned()));
+    }
+
+    /// Found and gone are cached; a failed lookup is not (it is tried again).
+    #[test]
+    fn a_failed_lookup_is_not_cached() {
+        let mut it = ListItem::from_favorite(Favorite {
+            key: key(Lang::Es, "casa", "noun"),
+            added_ts: 0,
+        });
+        let fail = |_: &WordKey| Err(dict_core::Error::EntryNotFound(EntryId(0)));
+        assert_eq!(it.resolve_with(fail), Target::Failed);
+        assert_eq!(
+            it.resolve_with(|_| Ok(Some(EntryId(7)))),
+            Target::Found(EntryId(7))
+        );
+        assert_eq!(it.resolve_with(fail), Target::Found(EntryId(7)), "cached");
+
+        let mut gone = it.clone();
+        gone.target = None;
+        assert_eq!(gone.resolve_with(|_| Ok(None)), Target::Gone);
+        assert_eq!(gone.resolve_with(|_| Ok(Some(EntryId(1)))), Target::Gone);
+    }
+
+    fn hist(id: i64, word: &str) -> ListItem {
+        ListItem::from_history(HistoryItem {
+            id,
+            query: word.into(),
+            direction: Direction::EsEn,
+            key: key(Lang::Es, word, "noun"),
+            ts: 0,
+        })
+    }
+
+    /// The selection follows its item when the list is reloaded with rows added above it or
+    /// removed, and is gone with its item.
+    #[test]
+    fn the_selection_follows_its_item_across_reloads() {
+        let items = vec![hist(3, "casa"), hist(2, "perro"), hist(1, "gato")];
+        let mut sel = ListSel::default();
+        sel.step(&items, 1);
+        sel.step(&items, 1);
+        assert_eq!(sel.index(&items), Some(1));
+
+        // A new row for perro (another id, the same key and query) at the top.
+        let reloaded = vec![
+            hist(4, "perro"),
+            hist(3, "casa"),
+            hist(2, "perro"),
+            hist(1, "gato"),
+        ];
+        assert_eq!(
+            sel.index(&reloaded),
+            Some(2),
+            "still the row that was selected"
+        );
+        sel.step(&reloaded, 1);
+        assert_eq!(reloaded[sel.index(&reloaded).unwrap()].key.word, "gato");
+
+        // Favorites: a removed item above the selection.
+        let fav = |w: &str| {
+            ListItem::from_favorite(Favorite {
+                key: key(Lang::Es, w, "noun"),
+                added_ts: 0,
+            })
+        };
+        let favs = vec![fav("a"), fav("b"), fav("c")];
+        let mut sel = ListSel::default();
+        sel.select(&favs, Some(2));
+        let fewer = vec![fav("b"), fav("c")];
+        assert_eq!(sel.index(&fewer), Some(1));
+        // The selected item removed: nothing is selected, Enter opens nothing.
+        assert_eq!(sel.index(&[fav("a"), fav("b")]), None);
+        // Cleared list.
+        assert_eq!(sel.index(&[]), None);
+        sel.step(&[], 1);
+        assert_eq!(sel.index(&favs), None);
     }
 }
 
@@ -367,11 +522,11 @@ mod click {
             show(ui, "Favorites", &mut items, &dict, "none", &mut sel)
         });
         assert_eq!(clicked, Some(0));
-        assert_eq!(sel.selected, Some(0), "a click also selects");
-        sel.step(items.len(), 1);
-        assert_eq!(sel.selected, Some(0));
-        sel.selected = None;
-        sel.step(items.len(), -1);
-        assert_eq!(sel.selected, Some(0));
+        assert_eq!(sel.index(&items), Some(0), "a click also selects");
+        sel.step(&items, 1);
+        assert_eq!(sel.index(&items), Some(0));
+        sel.select(&items, None);
+        sel.step(&items, -1);
+        assert_eq!(sel.index(&items), Some(0));
     }
 }

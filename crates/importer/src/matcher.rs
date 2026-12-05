@@ -11,7 +11,8 @@
 //!    - *containment*: the label's word sequence (≥ 2 content words) occurs in the gloss;
 //!    - *overlap*: the share of the label's content words (folded, stopwords removed, lightly
 //!      stemmed) found in the gloss. A gloss word right after `this`/`such`/`its`/... ("the meat
-//!      of *this animal*") only refers back to another sense, so it counts a quarter.
+//!      of *this animal*") only refers back to another sense, so it counts a quarter. (`that`
+//!      and `those` are left out: they mostly open a relative clause, "a tool that *cuts*".)
 //!
 //!    Scores under [`MIN_SCORE`] count as 0.
 //! 2. **Align** monotonically: a DP picks, for the labels in order, senses that never go
@@ -129,10 +130,10 @@ const STOPWORDS: &[&str] = &[
     "sth",
 ];
 
-/// Words after which a gloss word only refers back to another sense.
-const ANAPHORS: &[&str] = &[
-    "this", "these", "that", "those", "such", "its", "their", "said",
-];
+/// Words after which a gloss word only refers back to another sense. Not `that`/`those`:
+/// they mostly open a relative clause ("a tool that cuts wood"), where the next word is the
+/// sense's own verb.
+const ANAPHORS: &[&str] = &["this", "these", "such", "its", "their", "said"];
 
 fn is_stopword(w: &str) -> bool {
     STOPWORDS.contains(&w)
@@ -148,6 +149,14 @@ fn words(text: &str) -> Vec<String> {
 }
 
 /// A light stemmer: plural and common verb/noun suffixes, keeping at least 4 characters.
+///
+/// A final silent `e` is dropped from the result too, so the base form meets its inflections,
+/// whose suffix already ate the `e`: `place`/`places`, `create`/`created`/`creating`,
+/// `pursue`/`pursuing` all give one stem. It is dropped only when 4 characters remain, which
+/// keeps short words apart (`hate`/`hat`, `care`/`car`, `rate`/`rat`, `tone`/`ton`). The cost
+/// is a few merges of longer pairs (`plane`/`plan`), which the suffix rules already make for
+/// their inflections (`planed`, `planning`); a label scores against one entry's few senses,
+/// so a stray shared stem there is rare and at worst adds overlap to one more sense.
 fn stem(w: &str) -> String {
     const SUFFIXES: &[(&str, &str)] = &[
         ("ments", ""),
@@ -163,16 +172,21 @@ fn stem(w: &str) -> String {
     if w.ends_with("ss") {
         return w.to_owned();
     }
+    let mut out = w.to_owned();
     for (suf, rep) in SUFFIXES {
         // A plain plural `s` may leave 3 characters (`dogs`); the rest must leave 4.
         let min = if *suf == "s" { 3 } else { 4 };
         if let Some(base) = w.strip_suffix(suf)
             && base.chars().count() + rep.len() >= min
         {
-            return format!("{base}{rep}");
+            out = format!("{base}{rep}");
+            break;
         }
     }
-    w.to_owned()
+    if out.ends_with('e') && out.chars().count() > 4 {
+        out.pop();
+    }
+    out
 }
 
 /// Drops a leading `to` (verbs) and one article, as in "to pursue" / "a dog".
@@ -190,13 +204,10 @@ fn strip_lead(mut w: &[String]) -> &[String] {
 
 /// The label text that is scored: no "see also" tail, no "synonym(s) of" prefix.
 fn clean_label(label: &str) -> &str {
-    let lower = label.to_lowercase();
-    let mut end = label.len();
-    if let Some(i) = lower.find("see also")
-        && lower.len() == label.len()
-    {
-        end = i;
-    }
+    // ASCII-only lowercasing keeps byte offsets equal to the original's (full lowercasing
+    // changes the length of `İ`, `K`, ...), so the index is valid in `label`.
+    let lower = label.to_ascii_lowercase();
+    let end = lower.find("see also").unwrap_or(label.len());
     let mut s = label[..end].trim_end_matches(|c: char| {
         c.is_whitespace() || matches!(c, '—' | '–' | '-' | ';' | ',' | ':' | '(')
     });
@@ -583,9 +594,68 @@ mod tests {
         assert_eq!(stem("glass"), "glass");
         assert_eq!(stem("red"), "red");
         assert_eq!(stem("berries"), "berry");
+        // A label written with "see also" in non-ASCII case-changing text does not panic, and
+        // the tail is still cut (`İ` lowercases to 3 bytes, `K` (Kelvin) to 1).
+        assert_eq!(clean_label("İİİ — see also x"), "İİİ");
+        assert_eq!(
+            clean_label("\u{212A}\u{212A}; See also x"),
+            "\u{212A}\u{212A}"
+        );
         // Anaphoric words count a quarter.
         let s = sense(&["The meat of this animal."]);
         assert_eq!(s.weight("animal"), ANAPHOR_WEIGHT);
         assert_eq!(s.weight("meat"), SCALE);
+    }
+
+    #[test]
+    fn stems_of_words_ending_in_e() {
+        for group in [
+            &["place", "places", "placed", "placing"][..],
+            &["table", "tables"],
+            &["create", "created", "creates", "creating"],
+            &["pursue", "pursued", "pursues", "pursuing"],
+            &["horse", "horses"],
+            &["manage", "managed", "managing", "management"],
+        ] {
+            let stems: Vec<String> = group.iter().map(|w| stem(w)).collect();
+            assert!(stems.iter().all(|s| *s == stems[0]), "{group:?}: {stems:?}");
+        }
+        // Short words keep their `e`, so they stay apart from their e-less neighbours.
+        for (a, b) in [
+            ("hate", "hat"),
+            ("care", "car"),
+            ("rate", "rat"),
+            ("tone", "ton"),
+        ] {
+            assert_ne!(stem(a), stem(b));
+        }
+        assert_eq!(stem("tree"), stem("trees"));
+        assert_eq!(stem("line"), stem("lines"));
+    }
+
+    #[test]
+    fn label_matches_inflected_gloss_word() {
+        let senses = vec![
+            sense(&["Any of several places where people gather."]),
+            sense(&["A unit of length."]),
+        ];
+        assert_eq!(run(&["place"], &senses), [(Some(0), MatchKind::Confident)]);
+        let senses = vec![
+            sense(&["A piece of furniture."]),
+            sense(&["Something created by hand."]),
+        ];
+        assert_eq!(run(&["create"], &senses), [(Some(1), MatchKind::Confident)]);
+    }
+
+    #[test]
+    fn relative_clause_verb_counts_fully() {
+        // "that" opens a relative clause here: "cuts" is the sense's own word, not an anaphor.
+        let s = sense(&["A tool that cuts wood."]);
+        assert_eq!(s.weight("cut"), SCALE);
+        let senses = vec![
+            sense(&["A tool that cuts wood."]),
+            sense(&["A unit of length."]),
+        ];
+        assert_eq!(run(&["cut"], &senses), [(Some(0), MatchKind::Confident)]);
     }
 }

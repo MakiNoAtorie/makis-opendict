@@ -125,19 +125,12 @@ impl UserDb {
         }
         let mut conn = Connection::open(path)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
-        // Reading the version writes nothing (and fails on a file that is not SQLite).
-        let found = user_version(&conn)?;
-        if found > USER_SCHEMA_VERSION {
-            return Err(Error::IncompatibleUserDb {
-                path: path.to_owned(),
-                found,
-                known: USER_SCHEMA_VERSION,
-            });
-        }
-        refuse_foreign_db(&conn, path, found)?;
+        // All version and foreign-file checks happen in `migrate`, under the write lock, and
+        // before anything is written. Only then is the journal mode set (it can write to the
+        // file), so a refused file is never touched.
+        migrate(&mut conn, path)?;
         // Returns the resulting mode as a row; `DELETE` is also SQLite's default.
         let _: String = conn.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))?;
-        migrate(&mut conn, path)?;
         Ok(UserDb { conn })
     }
 
@@ -341,6 +334,24 @@ fn refuse_foreign_db(conn: &Connection, path: &Path, found: i64) -> Result<(), E
     Ok(())
 }
 
+/// For a file already at the current `user_version`: requires the `history` and `favorites`
+/// tables, so a foreign file that merely carries the same version number is refused.
+fn require_user_tables(conn: &Connection, path: &Path) -> Result<(), Error> {
+    let n: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('history', 'favorites')",
+        [],
+        |r| r.get(0),
+    )?;
+    if n == 2 {
+        return Ok(());
+    }
+    Err(Error::NotAUserDb {
+        path: path.to_owned(),
+        reason: "it has the current user_version but lacks the history and favorites tables"
+            .to_owned(),
+    })
+}
+
 /// Runs the migration steps from the current `user_version` up to [`USER_SCHEMA_VERSION`],
 /// each step in its own transaction together with its version bump.
 fn migrate(conn: &mut Connection, path: &Path) -> Result<(), Error> {
@@ -355,11 +366,19 @@ fn migrate(conn: &mut Connection, path: &Path) -> Result<(), Error> {
                 known: USER_SCHEMA_VERSION,
             });
         }
-        if found == USER_SCHEMA_VERSION {
-            return Ok(());
-        }
+        let step = usize::try_from(found).ok().and_then(|n| MIGRATIONS.get(n));
+        let Some(step) = step else {
+            if found == USER_SCHEMA_VERSION {
+                require_user_tables(&tx, path)?;
+                return Ok(());
+            }
+            return Err(Error::NotAUserDb {
+                path: path.to_owned(),
+                reason: format!("its user_version is {found}"),
+            });
+        };
         refuse_foreign_db(&tx, path, found)?;
-        tx.execute_batch(MIGRATIONS[found as usize])?;
+        tx.execute_batch(step)?;
         // `PRAGMA` cannot take bound parameters; the number is ours.
         tx.execute_batch(&format!("PRAGMA user_version = {}", found + 1))?;
         tx.commit()?;
@@ -511,6 +530,40 @@ mod tests {
         }
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert!(!s.file("user.db-journal").exists());
+    }
+
+    #[test]
+    fn negative_user_version_is_a_typed_error_and_untouched() {
+        let s = Scratch::new("negative");
+        let path = s.file("user.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch("CREATE TABLE t(x); PRAGMA user_version = -1;")
+                .unwrap();
+        }
+        let before = std::fs::read(&path).unwrap();
+        assert!(matches!(UserDb::open(&path), Err(Error::NotAUserDb { .. })));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        // `migrate` itself is also safe on a negative version.
+        let mut c = Connection::open(&path).unwrap();
+        assert!(matches!(
+            migrate(&mut c, &path),
+            Err(Error::NotAUserDb { .. })
+        ));
+    }
+
+    #[test]
+    fn current_version_without_user_tables_is_refused() {
+        let s = Scratch::new("sameversion");
+        let path = s.file("user.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch("CREATE TABLE other(x); PRAGMA user_version = 1;")
+                .unwrap();
+        }
+        let before = std::fs::read(&path).unwrap();
+        assert!(matches!(UserDb::open(&path), Err(Error::NotAUserDb { .. })));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     #[test]

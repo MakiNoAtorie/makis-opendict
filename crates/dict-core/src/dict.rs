@@ -167,13 +167,20 @@ fn immutable_uri(path: &Path) -> String {
 }
 
 /// [`immutable_uri`] of an already absolute path, as bytes.
-///
-/// Windows verbatim paths (`\\?\C:\x`, `\\?\UNC\server\share\x`, as returned by
-/// `std::fs::canonicalize`) are turned back into their plain form first: SQLite's URI parser
-/// would otherwise see `?` (percent-encoded) as part of the path and fail to open the file.
 fn uri_from_absolute(bytes: &[u8]) -> String {
+    uri_from_absolute_for(bytes, cfg!(windows))
+}
+
+/// [`uri_from_absolute`] for a given platform family. Only on Windows is `\` a separator
+/// (turned into `/`), and are verbatim paths (`\\?\C:\x`, `\\?\UNC\server\share\x`, as
+/// returned by `std::fs::canonicalize`) turned back into their plain form first: SQLite's URI
+/// parser would otherwise see `?` (percent-encoded) as part of the path and fail to open the
+/// file. On Unix a backslash is an ordinary file-name byte and is percent-encoded.
+fn uri_from_absolute_for(bytes: &[u8], windows: bool) -> String {
     let unverbatim: Vec<u8>;
-    let bytes = if let Some(rest) = bytes.strip_prefix(br"\\?\UNC\") {
+    let bytes = if !windows {
+        bytes
+    } else if let Some(rest) = bytes.strip_prefix(br"\\?\UNC\") {
         unverbatim = [br"\\".as_slice(), rest].concat();
         &unverbatim[..]
     } else if let Some(rest) = bytes
@@ -184,7 +191,7 @@ fn uri_from_absolute(bytes: &[u8]) -> String {
     } else {
         bytes
     };
-    let sep = |b: Option<&u8>| matches!(b, Some(b'/' | b'\\'));
+    let sep = |b: Option<&u8>| matches!(b, Some(b'/')) || (windows && matches!(b, Some(b'\\')));
     let mut s = String::with_capacity(bytes.len() + 24);
     s.push_str("file:");
     if sep(bytes.first()) && sep(bytes.get(1)) {
@@ -197,7 +204,7 @@ fn uri_from_absolute(bytes: &[u8]) -> String {
     }
     for &b in bytes {
         match b {
-            b'\\' => s.push('/'),
+            b'\\' if windows => s.push('/'),
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' | b':' => {
                 s.push(b as char)
             }
@@ -326,25 +333,38 @@ mod tests {
         let u = immutable_uri(Path::new("/tmp/año.db"));
         assert_eq!(u, "file:/tmp/a%C3%B1o.db?immutable=1");
         assert_eq!(
-            uri_from_absolute(br"C:\Users\me\dict.db"),
+            uri_from_absolute_for(br"C:\Users\me\dict.db", true),
             "file:/C:/Users/me/dict.db?immutable=1"
         );
         assert_eq!(
-            uri_from_absolute(br"\\server\share\dict.db"),
+            uri_from_absolute_for(br"\\server\share\dict.db", true),
             "file:////server/share/dict.db?immutable=1"
         );
         assert_eq!(
-            uri_from_absolute(b"//net/dict.db"),
+            uri_from_absolute_for(b"//net/dict.db", true),
             "file:////net/dict.db?immutable=1"
         );
         // Verbatim paths lose their `\\?\` prefix.
         assert_eq!(
-            uri_from_absolute(br"\\?\C:\Users\me\dict.db"),
+            uri_from_absolute_for(br"\\?\C:\Users\me\dict.db", true),
             "file:/C:/Users/me/dict.db?immutable=1"
         );
         assert_eq!(
-            uri_from_absolute(br"\\?\UNC\server\share\dict.db"),
+            uri_from_absolute_for(br"\\?\UNC\server\share\dict.db", true),
             "file:////server/share/dict.db?immutable=1"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_backslash_is_percent_encoded() {
+        assert_eq!(
+            uri_from_absolute(br"/tmp/a\b/dict.db"),
+            "file:/tmp/a%5Cb/dict.db?immutable=1"
+        );
+        assert_eq!(
+            uri_from_absolute_for(br"/tmp/\\?\C:\x", false),
+            "file:/tmp/%5C%5C%3F%5CC:%5Cx?immutable=1"
         );
         let rel = immutable_uri(Path::new("dict.db"));
         assert!(rel.starts_with("file:/") && rel.ends_with("/dict.db?immutable=1"));

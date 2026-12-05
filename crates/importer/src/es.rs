@@ -43,7 +43,10 @@ pub(crate) fn handle(entry: RawEntry, store: &mut Store, c: &mut Counters) -> Op
         return Some("es.no_word");
     }
     let pos = entry.pos.trim();
-    let etym_no = entry.etymology_number.unwrap_or(0);
+    let etym_no = entry.etym_no().unwrap_or_else(|_| {
+        bump(c, "es.etym_no_out_of_range");
+        0
+    });
 
     let mut real: Vec<SenseData> = Vec::new();
     let mut n_links = 0u64;

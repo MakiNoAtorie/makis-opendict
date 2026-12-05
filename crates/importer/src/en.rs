@@ -170,7 +170,10 @@ pub(crate) fn handle(
         return Some("en.no_word");
     }
     let pos = entry.pos.trim();
-    let etym_no = entry.etymology_number.unwrap_or(0);
+    let etym_no = entry.etym_no().unwrap_or_else(|_| {
+        bump(c, "en.etym_no_out_of_range");
+        0
+    });
     let head_fold = fold(word);
 
     let mut real: Vec<SenseData> = Vec::new();

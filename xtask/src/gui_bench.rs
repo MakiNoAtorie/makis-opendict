@@ -6,14 +6,16 @@
 //! - `cold_start`: wall time from spawn until the app prints `first-frame` (the window has
 //!   content on screen). Target p95 < 300 ms, on a warm OS file cache (the warm-up run).
 //!
-//! With `--db <path>` the app opens that DB (`OPENDICT_DB`) and, before its first frame,
-//! looks up `--query` (default `casa`) and shows the first hit's entry
+//! The command exits non-zero when a target is missed (after the CSV rows are written).
+//!
+//! With `--db <path>` the app opens that DB (`OPENDICT_DB`). Either way, before its first
+//! frame it looks up `--query` (default `casa`) and shows the first hit's entry
 //! (`OPENDICT_BENCH_QUERY`): cold start then includes the DB open and one entry, and memory
 //! is measured with one entry shown (SPEC "Performance targets"). The CSV `query` column
 //! records the font and the query, e.g. `dejavu q=casa`.
 //!
 //! - `idle_memory_mb`: macOS `footprint` phys_footprint of the process `--idle-secs` (10) after
-//!   spawn. Target < 120 MB (SPEC: GPU driver memory included). On Windows the private working set is measured by hand for now.
+//!   spawn. Target p95 < 120 MB (SPEC: GPU driver memory included). On Windows the private working set is measured by hand for now.
 //!
 //! Runs never touch the user's state: bench mode starts from defaults, saves nothing, uses an
 //! in-memory `user.db`, and `OPENDICT_STATE_DIR` points at `target/gui-bench-state`.
@@ -43,6 +45,15 @@ const COLD_START_TARGET_MS: f64 = 300.0;
 const IDLE_MEMORY_TARGET_MB: f64 = 120.0;
 /// How long to wait for the `first-frame` line before giving up.
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Bench variables of the app that only this harness may set.
+const BENCH_ENV: [&str; 5] = [
+    "OPENDICT_BENCH_SCREEN",
+    "OPENDICT_BENCH_QUERY",
+    "OPENDICT_BENCH_UPDATE",
+    "OPENDICT_BENCH_DIR",
+    "OPENDICT_BENCH_THEME",
+];
 
 #[derive(Args)]
 pub struct GuiBenchArgs {
@@ -98,6 +109,10 @@ struct Setup<'a> {
 fn one_run(bin: &Path, font: &str, setup: &Setup<'_>, idle: Duration) -> Result<Run> {
     let t0 = Instant::now();
     let mut cmd = Command::new(bin);
+    // Settings from the parent shell must not leak into the measured process.
+    for var in BENCH_ENV {
+        cmd.env_remove(var);
+    }
     if let Some(db) = setup.db {
         cmd.env("OPENDICT_DB", db);
     }
@@ -197,13 +212,28 @@ fn parse_footprint_bytes(text: &str) -> Option<u64> {
     num.parse().ok()
 }
 
-fn median_max(v: &[f64]) -> (f64, f64) {
+/// p50, p95 and max of `v` (NaN when empty).
+fn stats(v: &[f64]) -> (f64, f64, f64) {
     let mut s = v.to_vec();
     s.sort_by(f64::total_cmp);
     (
         percentile(&s, 50.0).unwrap_or(f64::NAN),
+        percentile(&s, 95.0).unwrap_or(f64::NAN),
         s.last().copied().unwrap_or(f64::NAN),
     )
+}
+
+/// Both verdicts use p95, so a single slow run cannot hide behind the median.
+fn cold_start_ok(p95_ms: f64) -> bool {
+    p95_ms < COLD_START_TARGET_MS
+}
+
+fn idle_memory_ok(p95_mb: f64) -> bool {
+    p95_mb < IDLE_MEMORY_TARGET_MB
+}
+
+fn verdict(ok: bool) -> &'static str {
+    if ok { "pass" } else { "FAIL" }
 }
 
 struct FontResult {
@@ -239,14 +269,13 @@ pub fn run(root: &Path, args: &GuiBenchArgs) -> Result<()> {
         Some(p) => Some(std::path::absolute(p).unwrap_or_else(|_| p.clone())),
         None => None,
     };
-    let query = args
-        .query
-        .clone()
-        .or_else(|| db.as_ref().map(|_| "casa".to_owned()));
+    // An entry is always shown (SPEC's metric is measured with one entry), whichever DB the
+    // app opens.
+    let query = args.query.clone().unwrap_or_else(|| "casa".to_owned());
     let state_dir = root.join("target").join("gui-bench-state");
     let setup = Setup {
         db: db.as_deref(),
-        query: query.as_deref(),
+        query: Some(&query),
         state_dir: &state_dir,
     };
 
@@ -277,17 +306,41 @@ pub fn run(root: &Path, args: &GuiBenchArgs) -> Result<()> {
     }
 
     println!(
-        "\n{:<10} {:>14} {:>14} {:>16}",
-        "font", "cold p50 (ms)", "cold max (ms)", "idle footprint"
+        "\n{:<10} {:>13} {:>13} {:>8} {:>16} {:>8}",
+        "font", "cold p50 (ms)", "cold p95 (ms)", "cold", "idle p95 (MB)", "memory"
     );
+    let mut failed = Vec::new();
     for r in &results {
-        let (p50, max) = median_max(&r.starts);
-        let mem = if r.memory.is_empty() {
-            "n/a".to_owned()
+        let (p50, p95, _) = stats(&r.starts);
+        let cold = cold_start_ok(p95);
+        if !cold {
+            failed.push(format!(
+                "{}: cold start p95 {p95:.0} ms >= {COLD_START_TARGET_MS:.0} ms",
+                r.font
+            ));
+        }
+        let (mem, mem_verdict) = if r.memory.is_empty() {
+            ("n/a".to_owned(), "n/a")
         } else {
-            format!("{:.1} MB", median_max(&r.memory).0)
+            let (_, mp95, _) = stats(&r.memory);
+            let ok = idle_memory_ok(mp95);
+            if !ok {
+                failed.push(format!(
+                    "{}: idle memory p95 {mp95:.1} MB >= {IDLE_MEMORY_TARGET_MB:.0} MB",
+                    r.font
+                ));
+            }
+            (format!("{mp95:.1}"), verdict(ok))
         };
-        println!("{:<10} {:>14.0} {:>14.0} {:>16}", r.font, p50, max, mem);
+        println!(
+            "{:<10} {:>13.0} {:>13.0} {:>8} {:>16} {:>8}",
+            r.font,
+            p50,
+            p95,
+            verdict(cold),
+            mem,
+            mem_verdict
+        );
     }
     if !cfg!(target_os = "macos") {
         println!("\nmemory: measure by hand on Windows (private working set)");
@@ -299,18 +352,10 @@ pub fn run(root: &Path, args: &GuiBenchArgs) -> Result<()> {
     let machine = args.machine.clone().unwrap_or_else(default_machine);
     let os = os_description();
     let iterations = args.runs.to_string();
-    let query_of = |font: &str| match &query {
-        Some(q) => format!("{font} q={q}"),
-        None => font.to_owned(),
-    };
-    let verdict = |ok: bool| if ok { "pass" } else { "FAIL" };
+    let query_of = |font: &str| format!("{font} q={query}");
     let mut lines = Vec::new();
     for r in &results {
-        let mut sorted = r.starts.clone();
-        sorted.sort_by(f64::total_cmp);
-        let p50 = percentile(&sorted, 50.0).unwrap_or(f64::NAN);
-        let p95 = percentile(&sorted, 95.0).unwrap_or(f64::NAN);
-        let max = sorted.last().copied().unwrap_or(f64::NAN);
+        let (p50, p95, max) = stats(&r.starts);
         let ms = |v: f64| format!("{v:.3}");
         lines.push(csv_line(&[
             &ts,
@@ -324,14 +369,11 @@ pub fn run(root: &Path, args: &GuiBenchArgs) -> Result<()> {
             &ms(p50),
             &ms(p95),
             &ms(max),
-            verdict(p95 < COLD_START_TARGET_MS),
+            verdict(cold_start_ok(p95)),
         ]));
         if !r.memory.is_empty() {
-            let (p50, max) = median_max(&r.memory);
-            let mut sorted = r.memory.clone();
-            sorted.sort_by(f64::total_cmp);
-            let p95 = percentile(&sorted, 95.0).unwrap_or(f64::NAN);
-            let value = format!("mb={p50:.1} {}", verdict(p50 < IDLE_MEMORY_TARGET_MB));
+            let (p50, p95, max) = stats(&r.memory);
+            let value = format!("mb={p95:.1} {}", verdict(idle_memory_ok(p95)));
             lines.push(csv_line(&[
                 &ts,
                 &sha,
@@ -358,6 +400,9 @@ pub fn run(root: &Path, args: &GuiBenchArgs) -> Result<()> {
         lines.len(),
         out.display()
     );
+    if !failed.is_empty() {
+        bail!("target missed:\n  {}", failed.join("\n  "));
+    }
     Ok(())
 }
 
@@ -374,7 +419,27 @@ mod tests {
     }
 
     #[test]
-    fn median_and_max() {
-        assert_eq!(median_max(&[3.0, 1.0, 2.0]), (2.0, 3.0));
+    fn stats_are_p50_p95_max() {
+        let (p50, p95, max) = stats(&[3.0, 1.0, 2.0]);
+        assert_eq!((p50, max), (2.0, 3.0));
+        assert!(p95 > 2.0 && p95 <= 3.0);
+    }
+
+    #[test]
+    fn memory_verdict_uses_p95_not_the_median() {
+        // The CSV row that read "pass": 87.4 median, 140 for the slow runs.
+        let (p50, p95, _) = stats(&[87.4, 87.4, 87.4, 140.0, 140.0]);
+        assert!(idle_memory_ok(p50));
+        assert!(!idle_memory_ok(p95));
+        assert!(cold_start_ok(299.0) && !cold_start_ok(300.0));
+        assert_eq!(verdict(false), "FAIL");
+    }
+
+    #[test]
+    fn bench_env_covers_the_app_variables() {
+        for v in BENCH_ENV {
+            assert!(v.starts_with("OPENDICT_BENCH_"));
+        }
+        assert_eq!(BENCH_ENV.len(), 5);
     }
 }

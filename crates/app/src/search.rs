@@ -92,7 +92,7 @@ pub struct Search {
     pub error: Option<String>,
     /// The (query, direction) that [`Self::rows`] belong to.
     computed: Option<(String, Direction)>,
-    /// Keeps the selected row in view after ↑/↓.
+    /// Keeps the selected row in view after every selection change.
     scroll: ListScroll,
 }
 
@@ -112,15 +112,16 @@ impl ListScroll {
     }
 
     /// `area`, scrolled so that row `selected` (rows of height `row_h`, no spacing) is
-    /// visible, if that was requested.
+    /// visible, if that was requested. The request stays pending until the list has been
+    /// shown once (its view height is known).
     pub fn area(
         &mut self,
         area: egui::ScrollArea,
         selected: Option<usize>,
         row_h: f32,
     ) -> egui::ScrollArea {
-        if std::mem::take(&mut self.pending)
-            && self.view > 0.0
+        if self.view > 0.0
+            && std::mem::take(&mut self.pending)
             && let Some(i) = selected
         {
             let top = i as f32 * row_h;
@@ -175,9 +176,10 @@ impl Search {
         }
     }
 
-    /// Selects the first hit (or nothing if there is none).
+    /// Selects the first hit (or nothing if there is none) and scrolls it into view.
     pub fn select_first(&mut self) {
         self.selected = self.rows.iter().position(|r| matches!(r, Row::Entry(_)));
+        self.scroll.request();
     }
 
     /// Moves the selection `by` hits (↑/↓), skipping the reverse-hits caption, and scrolls
@@ -198,13 +200,14 @@ impl Search {
         changed
     }
 
-    /// Selects the first row of entry `id` (a primary hit before a reverse one). Returns
-    /// false, and clears the selection, if no row has it.
+    /// Selects the first row of entry `id` (a primary hit before a reverse one) and scrolls
+    /// it into view. Returns false, and clears the selection, if no row has it.
     pub fn select_id(&mut self, id: EntryId) -> bool {
         self.selected = self
             .rows
             .iter()
             .position(|r| matches!(r, Row::Entry(e) if e.id == id));
+        self.scroll.request();
         self.selected.is_some()
     }
 
@@ -345,6 +348,48 @@ fn row_ui(ui: &mut Ui, row: &Row, i: usize, selected: bool, h: f32, pad: f32) ->
 mod tests {
     use super::*;
     use dict_core::{EntrySummary, Hit, Lang, ReverseHit};
+
+    /// Every way the selection changes asks the list to scroll to it; the request waits until
+    /// the list has a view height, then scrolls once.
+    #[test]
+    fn selection_changes_scroll_the_list() {
+        let mut s = Search::new(Direction::EsEn);
+        let hit = |id| {
+            Row::Entry(ResultRow {
+                id: EntryId(id),
+                heading: String::new(),
+                reverse: false,
+                forms: Vec::new(),
+                snippet: None,
+                snippet_sense: 1,
+            })
+        };
+        s.rows = vec![hit(1), hit(2), hit(3)];
+        for change in [
+            Search::select_first as fn(&mut Search),
+            |s: &mut Search| {
+                s.select_id(EntryId(1));
+            },
+            |s: &mut Search| {
+                s.move_selection(1);
+            },
+        ] {
+            s.scroll = ListScroll::default();
+            change(&mut s);
+            assert!(s.scroll.pending);
+        }
+
+        let area = || egui::ScrollArea::vertical();
+        let mut sc = ListScroll::default();
+        sc.request();
+        // Not shown yet (no view height): still pending.
+        let _ = sc.area(area(), Some(30), 10.0);
+        assert!(sc.pending);
+        sc.view = 100.0;
+        sc.offset = 0.0;
+        let _ = sc.area(area(), Some(30), 10.0);
+        assert!(!sc.pending, "used once the view height is known");
+    }
 
     fn summary(id: i64, word: &str) -> EntrySummary {
         EntrySummary {

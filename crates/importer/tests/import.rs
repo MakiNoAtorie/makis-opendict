@@ -9,8 +9,19 @@ use fixtures::wordnet::{oewn_corpus, write_xml_gz};
 use importer::{Error, ImportOptions, ImportStats, Phase, Progress, import, tmp_path};
 use rusqlite::{Connection, OpenFlags};
 
-const KAIKKI_FILE: &str = "kaikki-es-en.jsonl.gz";
-const OEWN_FILE: &str = "english-wordnet-2025.xml.gz";
+/// File names come from the embedded `data/sources.toml`, so a bump there cannot leave the
+/// fixtures without a source.
+fn source_file(id: &str) -> String {
+    importer::sources::source(id).file
+}
+
+fn kaikki_file() -> String {
+    source_file(importer::sources::KAIKKI_ID)
+}
+
+fn oewn_file() -> String {
+    source_file(importer::sources::OEWN_ID)
+}
 
 /// A temp directory removed on drop.
 struct TempDir(PathBuf);
@@ -18,7 +29,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(tag: &str) -> Self {
         static N: AtomicUsize = AtomicUsize::new(0);
-        let p = std::env::temp_dir().join(format!(
+        let p = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
             "importer-test-{}-{tag}-{}",
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
@@ -43,15 +54,16 @@ fn opts(dir: &TempDir) -> ImportOptions {
     ImportOptions {
         data_dir: dir.path().to_owned(),
         out: dir.path().join("dict.db"),
+        built_at: None,
     }
 }
 
 fn write_lines(dir: &TempDir, lines: Vec<String>) {
-    write_jsonl_gz(lines, &dir.path().join(KAIKKI_FILE)).unwrap();
+    write_jsonl_gz(lines, &dir.path().join(kaikki_file())).unwrap();
 }
 
 fn write_oewn(dir: &Path) {
-    write_xml_gz(&oewn_corpus(), &dir.join(OEWN_FILE)).unwrap();
+    write_xml_gz(&oewn_corpus(), &dir.join(oewn_file())).unwrap();
 }
 
 fn run(dir: &TempDir) -> Result<ImportStats, Error> {
@@ -66,14 +78,16 @@ fn open(path: &Path) -> Connection {
 fn corpus() -> &'static (PathBuf, ImportStats) {
     static DB: OnceLock<(PathBuf, ImportStats)> = OnceLock::new();
     DB.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("importer-test-{}-corpus", std::process::id()));
+        // A fixed dir (removed and regenerated here), so runs do not accumulate temp dirs.
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("importer-test-corpus");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        write_jsonl_gz(fixture_lines(None), &dir.join(KAIKKI_FILE)).unwrap();
+        write_jsonl_gz(fixture_lines(None), &dir.join(kaikki_file())).unwrap();
         write_oewn(&dir);
         let o = ImportOptions {
             data_dir: dir.clone(),
             out: dir.join("dict.db"),
+            built_at: None,
         };
         let stats = import(&o, &mut |_| {}, &AtomicBool::new(false)).unwrap();
         (o.out, stats)
@@ -485,6 +499,8 @@ fn meta_contents() {
     let c = db();
     let (_, s) = corpus();
     assert_eq!(meta(&c, "schema_version").as_deref(), Some("2"));
+    let built = meta(&c, "built_at").expect("built_at");
+    built.parse::<u64>().expect("built_at is Unix seconds");
     for t in [
         "entries",
         "senses",
@@ -566,11 +582,12 @@ fn manifest_fields_are_copied() {
     write_lines(&dir, fixture_lines(None));
     std::fs::write(
         dir.path().join("manifest.toml"),
-        r#"
+        format!(
+            r#"
 [[file]]
 id = "kaikki-raw"
 url = "/local/raw.jsonl.gz"
-file = "kaikki-es-en.jsonl.gz"
+file = "{}"
 fetched_at_unix = 1796471229
 last_modified = "Fri, 30 Oct 2026 20:48:24 GMT"
 upstream_sha256 = "aa"
@@ -582,13 +599,16 @@ lines_kept = 7
 [[file]]
 id = "oewn"
 url = "https://example.com/oewn"
-file = "english-wordnet-2025.xml.gz"
+file = "{}"
 fetched_at_unix = 1
 upstream_sha256 = "cc"
 upstream_bytes = 1
 sha256 = "cc"
 bytes = 1
 "#,
+            kaikki_file(),
+            oewn_file()
+        ),
     )
     .unwrap();
     run(&dir).unwrap();
@@ -944,10 +964,67 @@ fn match_breakdown_is_counted() {
          WHERE source = 'wikt-translations' AND sense_label IS NOT NULL)",
         [],
     );
-    // Every distinct label of an entry was matched once (the sense-level one is not counted).
+    // Every distinct label of an entry was matched once. A label that only sits on a translation
+    // inside a real sense is stored but needs no match, so it is not counted.
+    let sense_level = sense_level_only_labels();
+    assert!(sense_level > 0, "the fixture should have one (house)");
     let total =
         k("exact") + k("confident") + k("order_filled") + k("single_sense") + k("unmatched");
-    assert_eq!(total as i64, labels - 1);
+    assert_eq!(total as i64, labels - sense_level);
+}
+
+/// Distinct `(entry, label)` pairs stored for Spanish translations that sit inside a real sense
+/// of an English fixture entry and whose label is on no entry-level translation of that entry.
+fn sense_level_only_labels() -> i64 {
+    let label = |t: &serde_json::Value| {
+        t["sense"]
+            .as_str()
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+    };
+    let is_es = |t: &serde_json::Value| t["lang_code"] == "es" || t["code"] == "es";
+    let mut found = std::collections::BTreeSet::new();
+    for line in fixture_lines(None) {
+        // The corpus has noise lines (not JSON) that the importer skips.
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if v["lang_code"] != "en" {
+            continue;
+        }
+        let entry_level: Vec<String> = v["translations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|t| is_es(t))
+            .filter_map(label)
+            .collect();
+        for sense in v["senses"].as_array().into_iter().flatten() {
+            for t in sense["translations"].as_array().into_iter().flatten() {
+                if let Some(l) = label(t).filter(|l| is_es(t) && !entry_level.contains(l)) {
+                    found.insert((
+                        v["word"].as_str().unwrap().to_owned(),
+                        v["pos"].as_str().unwrap().to_owned(),
+                        l,
+                    ));
+                }
+            }
+        }
+    }
+    let conn = db();
+    found
+        .iter()
+        .map(|(word, pos, l)| {
+            count(
+                &conn,
+                "SELECT count(DISTINCT t.entry_id) FROM translations t
+                 JOIN entries e ON e.id = t.entry_id
+                 WHERE t.source = 'wikt-translations' AND e.lang = 'en'
+                   AND e.word = ?1 AND e.pos = ?2 AND t.sense_label = ?3",
+                (word, pos, l),
+            )
+        })
+        .sum()
 }
 
 #[test]
@@ -1009,7 +1086,9 @@ fn corrupt_wordnet_keeps_old_db() {
     write_lines(&dir, fixture_lines(None));
     let xml = oewn_corpus();
     // Truncated mid-document: not well-formed.
-    write_xml_gz(&xml[..xml.len() / 2], &dir.path().join(OEWN_FILE)).unwrap();
+    // (`floor_char_boundary`: the fixture has IPA, so the middle may be inside a character.)
+    let half = xml.floor_char_boundary(xml.len() / 2);
+    write_xml_gz(&xml[..half], &dir.path().join(oewn_file())).unwrap();
     std::fs::write(opts(&dir).out, OLD).unwrap();
     let r = run(&dir);
     assert!(matches!(r, Err(Error::Xml { .. })), "{r:?}");
@@ -1030,8 +1109,14 @@ fn two_imports_are_byte_identical() {
     write_lines(&b, lines);
     write_oewn(a.path());
     write_oewn(b.path());
-    let sa = run(&a).unwrap();
-    let sb = run(&b).unwrap();
+    // `built_at` is the one timestamp; fix it for both.
+    let fixed = |d: &TempDir| ImportOptions {
+        built_at: Some(1_700_000_000),
+        ..opts(d)
+    };
+    let run_fixed = |d: &TempDir| import(&fixed(d), &mut |_| {}, &AtomicBool::new(false));
+    let sa = run_fixed(&a).unwrap();
+    let sb = run_fixed(&b).unwrap();
     assert_eq!(sa, sb);
     assert!(sa.rows_of("forms") > 1000);
     // English data from both sources is in it.
@@ -1042,6 +1127,10 @@ fn two_imports_are_byte_identical() {
     let da = std::fs::read(a.path().join("dict.db")).unwrap();
     let db = std::fs::read(b.path().join("dict.db")).unwrap();
     assert!(da == db, "the two DBs differ");
+    assert_eq!(
+        meta(&open(&a.path().join("dict.db")), "built_at").as_deref(),
+        Some("1700000000")
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1122,7 +1211,7 @@ fn cancel_at_each_later_phase_keeps_old_db() {
 fn corrupt_gzip_keeps_old_db() {
     let dir = TempDir::new("corrupt");
     write_lines(&dir, fixture_lines(Some((3000, 3))));
-    let gz = dir.path().join(KAIKKI_FILE);
+    let gz = dir.path().join(kaikki_file());
     let mut bytes = std::fs::read(&gz).unwrap();
     let mid = bytes.len() / 2;
     for b in &mut bytes[mid..mid + 64] {
@@ -1139,7 +1228,7 @@ fn corrupt_gzip_keeps_old_db() {
 fn truncated_gzip_keeps_old_db() {
     let dir = TempDir::new("truncated");
     write_lines(&dir, fixture_lines(Some((3000, 4))));
-    let gz = dir.path().join(KAIKKI_FILE);
+    let gz = dir.path().join(kaikki_file());
     let bytes = std::fs::read(&gz).unwrap();
     std::fs::write(&gz, &bytes[..bytes.len() * 2 / 3]).unwrap();
     std::fs::write(opts(&dir).out, OLD).unwrap();
@@ -1464,7 +1553,7 @@ fn proper_nouns_match_oewn_nouns() {
                 .definition("a mountain range"),
         )
         .build();
-    write_xml_gz(&xml, &dir.path().join(OEWN_FILE)).unwrap();
+    write_xml_gz(&xml, &dir.path().join(oewn_file())).unwrap();
     let lines = vec![
         // No Wiktionary data: kept because OEWN has Paris as a noun.
         to_line(

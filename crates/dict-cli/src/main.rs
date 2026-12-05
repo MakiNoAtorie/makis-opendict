@@ -1,7 +1,7 @@
 //! Command-line query tool over `dict_core` (and the target of the benchmarks).
 //!
 //! - `dict-cli query --dir es-en|en-es|syn <q>`: ranked hits, EN→ES reverse hits, then the
-//!   top entry in full.
+//!   top entry in full (the first hit, else the first reverse hit, as in the app).
 //! - `dict-cli complete --dir … <prefix>`: autocomplete suggestions.
 //! - `dict-cli entry <id>`: one entry in full.
 //! - `dict-cli fulltext --dir … <q>`: gloss search.
@@ -9,8 +9,9 @@
 //!
 //! Every command takes `--db <path>` (else `OPENDICT_DB`, the data dir, next to the
 //! executable) and `--json`. A missing DB lists the places tried and exits with status 2.
+//! A closed stdout (`dict-cli … | head`) is not an error.
 
-use std::io::Write as _;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -18,7 +19,6 @@ use anyhow::Context as _;
 use clap::{Parser, Subcommand};
 use dict_core::{
     Completion, Dict, Direction, Entry, EntryId, EntrySummary, Hit, LookupResult, ReverseHit, Tier,
-    describe_tags,
 };
 use serde_json::{Value, json};
 
@@ -100,7 +100,7 @@ fn run(cli: &Cli, path: &std::path::Path) -> anyhow::Result<()> {
     match &cli.cmd {
         Cmd::Query { dir, limit, query } => {
             let res = dict.lookup(query, *dir)?;
-            let top = res.best().map(|h| dict.entry(h.entry.id)).transpose()?;
+            let top = res.first_entry().map(|e| dict.entry(e.id)).transpose()?;
             if cli.json {
                 out = json!({
                     "query": res.query,
@@ -178,10 +178,21 @@ fn run(cli: &Cli, path: &std::path::Path) -> anyhow::Result<()> {
             }
         }
         Cmd::Plans => {
-            for (name, plan) in dict.query_plans()? {
-                out.push_str(&format!("{name}:\n"));
-                for l in plan {
-                    out.push_str(&format!("  {l}\n"));
+            let plans = dict.query_plans()?;
+            if cli.json {
+                out = Value::Array(
+                    plans
+                        .iter()
+                        .map(|(name, plan)| json!({ "name": name, "plan": plan }))
+                        .collect(),
+                )
+                .to_string();
+            } else {
+                for (name, plan) in plans {
+                    out.push_str(&format!("{name}:\n"));
+                    for l in plan {
+                        out.push_str(&format!("  {l}\n"));
+                    }
                 }
             }
         }
@@ -189,8 +200,17 @@ fn run(cli: &Cli, path: &std::path::Path) -> anyhow::Result<()> {
     if cli.json {
         out.push('\n');
     }
-    std::io::stdout().write_all(out.as_bytes())?;
+    write_out(&mut io::stdout().lock(), out.as_bytes())?;
     Ok(())
+}
+
+/// Writes `bytes` and flushes. A reader that went away (`| head`) is not an error: there is
+/// nobody left to tell.
+fn write_out(w: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+    match w.write_all(bytes).and_then(|()| w.flush()) {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        r => r,
+    }
 }
 
 fn write_lookup(out: &mut String, res: &LookupResult, limit: usize) {
@@ -232,20 +252,22 @@ fn write_hit(out: &mut String, n: usize, h: &Hit) {
         h.entry.id
     ));
     if h.tier == Tier::Form {
-        let via: Vec<String> = h
-            .forms
-            .iter()
-            .map(|f| {
-                let tags: Vec<String> = f.tag_sets.iter().map(|t| describe_tags(t)).collect();
-                format!("{} → {} ({})", f.form, h.entry.word, tags.join("; "))
-            })
-            .collect();
-        out.push_str(&format!("  {}", via.join("; ")));
+        out.push_str(&format!("  {}", form_label(h)));
     }
     if let Some(s) = &h.snippet {
         out.push_str(&format!("  “{s}”"));
     }
     out.push('\n');
+}
+
+/// `fui: 1st pers. sing. preterite indicative of ir`, one per form, joined with `"; "` (the
+/// app's results list uses the same text). A form without tags gives `form of`.
+fn form_label(h: &Hit) -> String {
+    h.forms
+        .iter()
+        .map(|f| format!("{}: {} {}", f.form, f.label(), h.entry.word))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 fn summary_json(s: &EntrySummary) -> Value {
@@ -300,4 +322,74 @@ fn entry_json(e: &Entry) -> Value {
             "tags": i.tags, "label": i.label, "forms": i.forms,
         })).collect::<Vec<_>>(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dict_core::{FormMatch, Lang};
+
+    /// A writer whose reader has gone away.
+    struct ClosedPipe;
+
+    impl Write for ClosedPipe {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    /// A writer that fails for another reason.
+    struct Full;
+
+    impl Write for Full {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::StorageFull.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn broken_pipe_is_success_other_errors_are_not() {
+        assert!(write_out(&mut ClosedPipe, b"hello\n").is_ok());
+        assert!(write_out(&mut Full, b"hello\n").is_err());
+        let mut buf = Vec::new();
+        write_out(&mut buf, b"hello\n").unwrap();
+        assert_eq!(buf, b"hello\n");
+    }
+
+    #[test]
+    fn form_label_matches_the_app() {
+        let tags = |s: &str| s.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        let h = Hit {
+            entry: EntrySummary {
+                id: EntryId(1),
+                lang: Lang::Es,
+                word: "ir".into(),
+                pos: "verb".into(),
+                etym_no: 0,
+                n_senses: 3,
+            },
+            tier: Tier::Form,
+            forms: vec![
+                FormMatch {
+                    form: "fui".into(),
+                    tag_sets: vec![tags("first-person indicative preterite singular")],
+                },
+                FormMatch {
+                    form: "fuí".into(),
+                    tag_sets: vec![],
+                },
+            ],
+            snippet: None,
+        };
+        assert_eq!(
+            form_label(&h),
+            "fui: 1st pers. sing. preterite indicative of ir; fuí: form of ir"
+        );
+    }
 }

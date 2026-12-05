@@ -127,8 +127,9 @@ pub fn read(i: &mut InputState, cx: KeyContext) -> Keys {
     k
 }
 
-/// Whether Alt+←/→ navigate (see the module docs): always off macOS; on macOS unless the
-/// search box has focus and is being edited (non-empty text that is not all selected).
+/// Whether Alt+←/→ navigate (see the module docs): always on platforms other than macOS; on
+/// macOS unless the search box has focus and is being edited (non-empty text that is not all
+/// selected).
 /// `selection`: the search box's selected char range (`None`: unknown).
 pub fn alt_arrows_navigate(
     mac: bool,

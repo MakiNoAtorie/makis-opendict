@@ -6,6 +6,7 @@
 //! are *flags*.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 
 /// A tag's dimension. The declaration order is the order [`describe_tags`] renders them in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -89,9 +90,12 @@ pub fn describe_tags<S: AsRef<str>>(tags: &[S]) -> String {
         (None, Some(_)) => Ordering::Greater,
         (None, None) => a.1.cmp(&b.1),
     });
-    parts.dedup_by(|a, b| a.2 == b.2);
+    let mut seen: HashSet<String> = HashSet::new();
     let mut out = String::new();
     for (_, _, label) in parts {
+        if !seen.insert(label.clone()) {
+            continue;
+        }
         if !out.is_empty() {
             out.push(' ');
         }
@@ -143,57 +147,100 @@ fn is_subset(small: &[String], big: &[String]) -> bool {
 /// Merges near-duplicate tag sets that describe one (form, lemma) pair.
 ///
 /// 1. A set that is a subset of another is dropped: `{plural}` vs `{feminine, plural}`.
-/// 2. Two sets that are *compatible* are replaced by their union: no dimension (person,
-///    number, tense, mood, ...) has two different values and the other tags (`misspelling`,
-///    `obsolete`, `gerund` is a dimension value, ...) are identical. So
+/// 2. Sets that are *compatible* (no dimension, such as person, number, tense or mood, has
+///    two different values, and the other tags such as `misspelling` or `obsolete` are
+///    identical) are replaced by their union, but only when that is unambiguous: a group of
+///    sets that are all compatible with each other and with no set outside the group. So
 ///    `{first-person, indicative, preterite}` and `{first-person, preterite, singular}` become
 ///    `{first-person, indicative, preterite, singular}`, while `cantamos`' present and
-///    preterite readings stay apart.
+///    preterite readings stay apart. A set compatible with two readings that conflict
+///    (`{plural}` next to `{first-person, present}` and `{third-person, preterite}`) could
+///    belong to either, so all three are kept.
 ///
-/// Repeats until nothing changes. Each output set is sorted and deduplicated; the sets keep
-/// the order in which they first appeared.
-pub fn merge_tag_sets(sets: Vec<Vec<String>>) -> Vec<Vec<String>> {
-    let mut sets: Vec<Vec<String>> = sets
-        .into_iter()
-        .map(|mut s| {
-            s.sort();
-            s.dedup();
-            s
-        })
-        .collect();
-    // Exact duplicates.
-    let mut i = 0;
-    while i < sets.len() {
-        if sets[..i].contains(&sets[i]) {
-            sets.remove(i);
-        } else {
-            i += 1;
+/// Repeats until nothing changes. The result does not depend on the input order, except for
+/// the order of the output sets: each output set is sorted and deduplicated, and the sets keep
+/// the order in which they (or the first of their merged parts) first appeared.
+pub fn merge_tag_sets(input: Vec<Vec<String>>) -> Vec<Vec<String>> {
+    // (first input position, sorted set)
+    let mut sets: Vec<(usize, Vec<String>)> = Vec::with_capacity(input.len());
+    for (i, mut s) in input.into_iter().enumerate() {
+        s.sort();
+        s.dedup();
+        // Exact duplicates.
+        if !sets.iter().any(|(_, t)| *t == s) {
+            sets.push((i, s));
         }
     }
-    'outer: loop {
-        for i in 0..sets.len() {
-            for j in 0..sets.len() {
-                if i == j {
-                    continue;
-                }
-                if is_subset(&sets[j], &sets[i]) {
-                    sets.remove(j);
-                    continue 'outer;
-                }
-                if compatible(&sets[i], &sets[j]) {
-                    let other = sets.remove(j);
-                    let keep = if j < i { i - 1 } else { i };
-                    let merged = &mut sets[keep];
-                    merged.extend(other);
-                    merged.sort();
-                    merged.dedup();
-                    continue 'outer;
+    loop {
+        let n = sets.len();
+        // 1. Drop strict subsets (exact duplicates are already gone).
+        let subsets: Vec<bool> = (0..n)
+            .map(|i| (0..n).any(|j| i != j && is_subset(&sets[i].1, &sets[j].1)))
+            .collect();
+        if subsets.iter().any(|&b| b) {
+            let mut k = 0;
+            sets.retain(|_| {
+                k += 1;
+                !subsets[k - 1]
+            });
+            continue;
+        }
+        // 2. Merge each connected group of the compatibility graph that is a clique.
+        let edge = |i: usize, j: usize| compatible(&sets[i].1, &sets[j].1);
+        let mut group: Vec<usize> = (0..n).collect();
+        for i in 0..n {
+            for j in i + 1..n {
+                if edge(i, j) {
+                    let (gi, gj) = (group[i], group[j]);
+                    for g in group.iter_mut() {
+                        if *g == gj {
+                            *g = gi;
+                        }
+                    }
                 }
             }
         }
-        break;
+        let mut merged = false;
+        let mut out: Vec<(usize, Vec<String>)> = Vec::with_capacity(n);
+        let mut done = vec![false; n];
+        for i in 0..n {
+            if done[i] {
+                continue;
+            }
+            let members: Vec<usize> = (0..n).filter(|&j| group[j] == group[i]).collect();
+            let clique = members
+                .iter()
+                .all(|&a| members.iter().all(|&b| a == b || edge(a, b)));
+            if members.len() > 1 && clique {
+                let mut u: Vec<String> = Vec::new();
+                for &m in &members {
+                    u.extend(sets[m].1.iter().cloned());
+                    done[m] = true;
+                }
+                u.sort();
+                u.dedup();
+                let first = members.iter().map(|&m| sets[m].0).min().unwrap_or(i);
+                out.push((first, u));
+                merged = true;
+            } else {
+                out.push(sets[i].clone());
+                done[i] = true;
+            }
+        }
+        if !merged {
+            break;
+        }
+        // A union can equal another set already present.
+        out.sort_by_key(|(i, _)| *i);
+        sets.clear();
+        for (i, s) in out {
+            if !sets.iter().any(|(_, t)| *t == s) {
+                sets.push((i, s));
+            }
+        }
     }
-    sets
+    sets.sort_by_key(|(i, _)| *i);
+    sets.into_iter().map(|(_, s)| s).collect()
 }
 
 /// Sort key for inflection-table rows: non-finite forms first, then by mood, tense, number,
@@ -275,6 +322,15 @@ mod tests {
             "pl. vos form misspelling"
         );
         assert_eq!(describe_tags(&v("plural plural")), "pl.");
+        // Repeats that are not next to each other after sorting.
+        assert_eq!(
+            describe_tags(&v("obsolete alternative obsolete")),
+            "obsolete alternative"
+        );
+        assert_eq!(
+            describe_tags(&v("plural obsolete plural misspelling obsolete")),
+            "pl. obsolete misspelling"
+        );
     }
 
     #[test]
@@ -334,6 +390,88 @@ mod tests {
         assert_eq!(merge_tag_sets(flags.clone()), flags);
         let running = vec![v("gerund"), v("participle present")];
         assert_eq!(merge_tag_sets(running.clone()), running);
+    }
+
+    #[test]
+    fn merge_leaves_ambiguous_sets_apart() {
+        // `{plural}` fits both readings, which conflict: no union is made.
+        let sets = vec![
+            v("plural"),
+            v("first-person present"),
+            v("preterite third-person"),
+        ];
+        assert_eq!(merge_tag_sets(sets.clone()), sets);
+        let rev: Vec<Vec<String>> = sets.iter().rev().cloned().collect();
+        assert_eq!(merge_tag_sets(rev.clone()), rev);
+        // A clique merges even when it is several sets.
+        assert_eq!(
+            merge_tag_sets(vec![
+                v("first-person"),
+                v("misspelling"),
+                v("preterite"),
+                v("indicative singular"),
+            ]),
+            vec![
+                v("first-person indicative preterite singular"),
+                v("misspelling")
+            ]
+        );
+    }
+
+    /// Calls `f` on every permutation of `items` (Heap's algorithm).
+    fn permutations<T: Clone>(items: &mut [T], k: usize, f: &mut impl FnMut(&[T])) {
+        if k <= 1 {
+            f(items);
+            return;
+        }
+        for i in 0..k - 1 {
+            permutations(items, k - 1, f);
+            if k.is_multiple_of(2) {
+                items.swap(i, k - 1);
+            } else {
+                items.swap(0, k - 1);
+            }
+        }
+        permutations(items, k - 1, f);
+    }
+
+    #[test]
+    fn merge_is_order_independent() {
+        let cases = [
+            vec![
+                v("plural"),
+                v("first-person present"),
+                v("preterite third-person"),
+                v("first-person indicative present"),
+                v("first-person preterite singular"),
+                v("first-person indicative preterite"),
+                v("misspelling singular"),
+            ],
+            vec![
+                v("first-person indicative preterite"),
+                v("first-person preterite singular"),
+                v("first-person indicative plural present"),
+                v("first-person indicative plural preterite"),
+                v("feminine plural"),
+                v("plural"),
+                v("gerund"),
+            ],
+        ];
+        for case in cases {
+            let canon = |mut sets: Vec<Vec<String>>| {
+                sets.sort();
+                sets
+            };
+            let want = canon(merge_tag_sets(case.clone()));
+            let mut items = case.clone();
+            let n = items.len();
+            let mut count = 0;
+            permutations(&mut items, n, &mut |p| {
+                count += 1;
+                assert_eq!(canon(merge_tag_sets(p.to_vec())), want, "{p:?}");
+            });
+            assert_eq!(count, (1..=n).product::<usize>());
+        }
     }
 
     #[test]

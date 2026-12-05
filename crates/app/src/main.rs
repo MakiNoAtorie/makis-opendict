@@ -47,23 +47,50 @@ mod user;
 
 use eframe::egui;
 
-/// The `--db <path>` / `--db=<path>` argument, if given. Other arguments are ignored (e.g.
-/// the `-psn_…` that macOS may pass to apps started from Finder).
-fn db_flag(args: impl IntoIterator<Item = std::ffi::OsString>) -> Option<std::path::PathBuf> {
+/// The message shown when `--db` has no usable value.
+const DB_FLAG_NEEDS_PATH: &str = "--db needs a path (--db <path> or --db=<path>)";
+
+/// The `--db <path>` / `--db=<path>` argument. Other arguments are ignored (e.g. the
+/// `-psn_…` that macOS may pass to apps started from Finder). The last valid one wins, but
+/// an explicit `--db` with a missing or empty value is an error, wherever it stands: it must
+/// not make the app open some other DB silently (SPEC: an explicit `--db` is authoritative).
+fn db_flag(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Result<Option<std::path::PathBuf>, &'static str> {
     let mut args = args.into_iter();
     let mut found = None;
+    let mut invalid = false;
     while let Some(a) = args.next() {
-        if a == "--db" {
-            found = args.next().map(Into::into);
+        let value: Option<std::path::PathBuf> = if a == "--db" {
+            args.next().map(Into::into)
         } else if let Some(p) = a.to_str().and_then(|s| s.strip_prefix("--db=")) {
-            found = Some(p.into());
+            Some(p.into())
+        } else {
+            continue;
+        };
+        match value.filter(|p| !p.as_os_str().is_empty()) {
+            Some(p) => found = Some(p),
+            None => invalid = true,
         }
     }
-    found.filter(|p: &std::path::PathBuf| !p.as_os_str().is_empty())
+    if invalid {
+        Err(DB_FLAG_NEEDS_PATH)
+    } else {
+        Ok(found)
+    }
 }
 
 fn main() -> eframe::Result {
-    let db_flag = db_flag(std::env::args_os().skip(1));
+    let db_flag = match db_flag(std::env::args_os().skip(1)) {
+        Ok(p) => p,
+        Err(msg) => {
+            // Open nothing else: an empty explicit path is missing, so the app shows the
+            // missing-DB screen with this message (there is no console on Windows releases).
+            eprintln!("makis-opendict: {msg}");
+            missing_db::set_flag_error(msg);
+            Some(std::path::PathBuf::new())
+        }
+    };
     let bench = app::Bench::from_env();
     let font_override = std::env::var("OPENDICT_FONT")
         .ok()
@@ -110,7 +137,7 @@ mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
-    use super::db_flag;
+    use super::{DB_FLAG_NEEDS_PATH, db_flag};
 
     fn args(a: &[&str]) -> Vec<OsString> {
         a.iter().map(OsString::from).collect()
@@ -118,22 +145,36 @@ mod tests {
 
     #[test]
     fn db_flag_forms() {
-        assert_eq!(db_flag(args(&[])), None);
-        assert_eq!(db_flag(args(&["-psn_0_123"])), None);
+        assert_eq!(db_flag(args(&[])), Ok(None));
+        assert_eq!(db_flag(args(&["-psn_0_123"])), Ok(None));
         assert_eq!(
             db_flag(args(&["--db", "/x/dict.db"])),
-            Some(PathBuf::from("/x/dict.db"))
+            Ok(Some(PathBuf::from("/x/dict.db")))
         );
         assert_eq!(
             db_flag(args(&["--db=C:\\d b\\dict.db"])),
-            Some(PathBuf::from("C:\\d b\\dict.db"))
+            Ok(Some(PathBuf::from("C:\\d b\\dict.db")))
         );
-        // The last one wins; a missing or empty value is no flag.
+        // The last valid one wins.
         assert_eq!(
             db_flag(args(&["--db", "a", "--db", "b"])),
-            Some(PathBuf::from("b"))
+            Ok(Some(PathBuf::from("b")))
         );
-        assert_eq!(db_flag(args(&["--db"])), None);
-        assert_eq!(db_flag(args(&["--db="])), None);
+    }
+
+    /// A missing or empty value is an error wherever it stands; it never clears (or hides
+    /// behind) a valid one.
+    #[test]
+    fn db_flag_without_a_value_is_an_error() {
+        for bad in [
+            &["--db"][..],
+            &["--db="],
+            &["--db", ""],
+            &["--db", "a", "--db"],
+            &["--db", "a", "--db="],
+            &["--db=", "--db", "a"],
+        ] {
+            assert_eq!(db_flag(args(bad)), Err(DB_FLAG_NEEDS_PATH), "{bad:?}");
+        }
     }
 }

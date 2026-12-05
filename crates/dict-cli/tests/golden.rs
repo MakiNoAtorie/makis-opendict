@@ -16,21 +16,34 @@ use fixtures::kaikki::{fixture_lines, write_jsonl_gz};
 use fixtures::wordnet::{oewn_corpus, write_xml_gz};
 use importer::{ImportOptions, import};
 
-const KAIKKI_FILE: &str = "kaikki-es-en.jsonl.gz";
-const OEWN_FILE: &str = "english-wordnet-2025.xml.gz";
+/// File names come from the embedded `data/sources.toml`, so a bump there cannot leave the
+/// fixture DB without a source.
+fn source_file(id: &str) -> String {
+    importer::sources::source(id).file
+}
 
 /// The fixture DB, imported once per test binary.
 fn db_path() -> &'static Path {
     static DB: OnceLock<PathBuf> = OnceLock::new();
     DB.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("dict-cli-golden-{}", std::process::id()));
+        // A fixed dir (removed and regenerated here), so runs do not accumulate temp dirs.
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("dict-cli-golden");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        write_jsonl_gz(fixture_lines(None), &dir.join(KAIKKI_FILE)).unwrap();
-        write_xml_gz(&oewn_corpus(), &dir.join(OEWN_FILE)).unwrap();
+        write_jsonl_gz(
+            fixture_lines(None),
+            &dir.join(source_file(importer::sources::KAIKKI_ID)),
+        )
+        .unwrap();
+        write_xml_gz(
+            &oewn_corpus(),
+            &dir.join(source_file(importer::sources::OEWN_ID)),
+        )
+        .unwrap();
         let o = ImportOptions {
             data_dir: dir.clone(),
             out: dir.join("dict.db"),
+            built_at: None,
         };
         import(&o, &mut |_| {}, &AtomicBool::new(false)).unwrap();
         o.out
@@ -47,7 +60,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(tag: &str) -> Self {
         static N: AtomicUsize = AtomicUsize::new(0);
-        let p = std::env::temp_dir().join(format!(
+        let p = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
             "dict-cli-test-{}-{tag}-{}",
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
@@ -747,11 +760,15 @@ fn cli(args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
+fn stderr(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
 #[test]
 fn cli_query_prints_hits_and_entry() {
     let db = db_path().to_str().unwrap();
     let out = cli(&["query", "--dir", "es-en", "fui", "--db", db]);
-    assert!(out.status.success());
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let s = String::from_utf8(out.stdout).unwrap();
     let lines: Vec<&str> = s.lines().collect();
     assert_eq!(lines[0], "query \"fui\" (es-en): 2 hit(s)");
@@ -760,7 +777,7 @@ fn cli_query_prints_hits_and_entry() {
         "{s}"
     );
     assert!(
-        lines[1].ends_with("  fui → ir (1st pers. sing. preterite indicative)"),
+        lines[1].ends_with("  fui: 1st pers. sing. preterite indicative of ir"),
         "{s}"
     );
     assert!(
@@ -769,6 +786,7 @@ fn cli_query_prints_hits_and_entry() {
     );
     assert_eq!(lines[3..5], ["", "ir (verb)  /iɾ/"]);
     let out = cli(&["query", "--dir", "en-es", "dog", "--db", db]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let s = String::from_utf8(out.stdout).unwrap();
     assert!(
         s.contains("reverse (Spanish glosses): 1 hit(s)\n   1. perro (noun)"),
@@ -780,20 +798,26 @@ fn cli_query_prints_hits_and_entry() {
 fn cli_json_and_other_commands() {
     let db = db_path().to_str().unwrap();
     let out = cli(&["--json", "--db", db, "query", "cancion"]);
-    assert!(out.status.success());
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["hits"][0]["tier"], "folded");
     assert_eq!(v["entry"]["entry"]["word"], "canción");
     let out = cli(&["--db", db, "complete", "--dir", "en-es", "hap"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "happy\nhappiness\n");
     let out = cli(&["--db", db, "fulltext", "snack"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert!(
         String::from_utf8(out.stdout)
             .unwrap()
             .contains("once (noun, etym. 2)")
     );
+    // A handled error (exit 1), not a panic (exit 101).
     let out = cli(&["--db", db, "entry", "999999"]);
-    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.starts_with("dict-cli: "), "{err}");
+    assert!(!err.contains("panicked"), "{err}");
 }
 
 #[test]

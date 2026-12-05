@@ -16,8 +16,14 @@ pub(crate) const FOLD_EQ: &str = concat!(
     " FROM entries e WHERE e.lang = ?1 AND e.word_fold = ?2"
 );
 
-/// One entry by id (lemmas reached through `forms`).
-pub(crate) const BY_ID: &str = concat!("SELECT ", entry_cols!(), " FROM entries e WHERE e.id = ?1");
+/// Tier 3: the entries of language `?2` among the ids in `?1`, a JSON array of distinct ids
+/// (the lemmas reached through `forms`, fetched in one statement). `CROSS JOIN` makes every
+/// id a primary-key lookup; the planner would otherwise scan the language's index range.
+pub(crate) const LEMMAS: &str = concat!(
+    "SELECT ",
+    entry_cols!(),
+    " FROM json_each(?1) j CROSS JOIN entries e ON e.id = j.value WHERE e.lang = ?2"
+);
 
 /// Prefix range, step 1: the length of the `?3`-th shortest folded headword in the range
 /// (0-based offset). Answered from the `entries(lang, word_fold)` index alone.
@@ -38,19 +44,24 @@ pub(crate) const PREFIX_ROWS: &str = concat!(
      AND length(e.word_fold) <= ?3"
 );
 
-/// Tier 5 / [`crate::Dict::fulltext`]: matching senses of entries in language `?2`, best
-/// bm25 rank first, at most `?3` senses.
+/// Tier 5 / [`crate::Dict::fulltext`]: entries of language `?2` with a sense matching `?1`,
+/// one row per entry at its best sense (lowest bm25 rank, then lowest sense id), ordered by
+/// that rank, then more senses, then the stable tiebreak; at most `?3` rows.
 ///
+/// Grouping in SQL means `?3` distinct entries come back whenever that many match.
 /// `CROSS JOIN` fixes the join order (FTS first, then primary-key lookups): with the
 /// `ANALYZE` stats of a real DB the planner otherwise walks every entry of the language.
 pub(crate) const FULLTEXT: &str = concat!(
-    "SELECT ",
+    "SELECT id, lang, word, pos, etym_no, n_senses, word_fold, gloss, r FROM (SELECT ",
     entry_cols!(),
-    ", s.gloss, gloss_fts.rank FROM gloss_fts \
+    ", s.gloss, gloss_fts.rank AS r, row_number() OVER \
+       (PARTITION BY e.id ORDER BY gloss_fts.rank, s.id) AS rn \
+     FROM gloss_fts \
      CROSS JOIN senses s ON s.id = gloss_fts.rowid \
      CROSS JOIN entries e ON e.id = s.entry_id \
-     WHERE gloss_fts MATCH ?1 AND e.lang = ?2 \
-     ORDER BY gloss_fts.rank LIMIT ?3"
+     WHERE gloss_fts MATCH ?1 AND e.lang = ?2) \
+     WHERE rn = 1 \
+     ORDER BY r, n_senses DESC, word_fold, word, pos, etym_no, id LIMIT ?3"
 );
 
 /// EN→ES secondary source: Spanish entries whose gloss-derived English terms equal `?1`
@@ -98,7 +109,7 @@ pub(crate) const FIND_ENTRIES: &str = "SELECT e.id, e.lang, e.word, e.pos, e.ety
 /// Every statement above, by name.
 pub(crate) const ALL: &[(&str, &str)] = &[
     ("fold_eq", FOLD_EQ),
-    ("by_id", BY_ID),
+    ("lemmas", LEMMAS),
     ("prefix_len", PREFIX_LEN),
     ("prefix_rows", PREFIX_ROWS),
     ("fulltext", FULLTEXT),

@@ -8,8 +8,10 @@
 //! For every source in [`Sources`], stream: HTTP body → SHA-256 tee → (kaikki: gunzip →
 //! `kaikki-es-en` filter → gzip) → `<work_dir>/<file>.part` → rename. The unfiltered dump is
 //! never written to disk. Then write `<work_dir>/manifest.toml` (provenance, read by the
-//! importer), run [`importer::import`] with `out = staging`, and delete the work dir's files.
-//! The live `dict.db` is never touched: [`swap_in`] does that, after the caller has closed it.
+//! importer), run [`importer::import`] with `out = staging`, check the new DB (it opens, and
+//! has Spanish and English entries and translations in both directions) and delete the work
+//! dir's files. The live `dict.db` is never touched: [`swap_in`] does that, after the caller
+//! has closed it, so it only ever sees a checked staging DB.
 //!
 //! # Failure invariants
 //! - On any error or cancel, `staging`, `<staging>.tmp` and every file this run created in
@@ -19,12 +21,19 @@
 //! - Cancel is polled at least every ~64 KiB of download and at every importer progress call;
 //!   a cancelled run returns [`Error::Cancelled`] promptly (within about a second).
 //! - A truncated download (connection closed early, Content-Length mismatch, gzip without its
-//!   trailer) is an error, never a silently smaller dictionary.
+//!   trailer) is an error, never a silently smaller dictionary. So is a filtered download that
+//!   kept no lines, an import without entries, and a new DB that fails the check above.
+//! - One build per data dir at a time: `<data dir>/update.lock` is held for the whole run and
+//!   while a finished staging file waits for [`swap_in`] (see `lock.rs`). If another window
+//!   holds it, [`build_update`] returns [`Error::Busy`] and deletes nothing.
+//! - Nothing is renamed into place unsynced: the importer fsyncs the staging DB, [`swap_in`]
+//!   fsyncs it again and (on Unix) the directory after the rename.
 //! - Peak memory: download and filter stream in constant memory; the import is the peak
 //!   (SPEC: under 1 GB for the whole process).
 
 mod download;
 mod filter;
+mod lock;
 mod manifest;
 
 use std::fs;
@@ -109,7 +118,8 @@ pub struct UpdateOptions {
     pub sources: Sources,
     /// Scratch dir for the filtered downloads and `manifest.toml`. Created if missing.
     pub work_dir: PathBuf,
-    /// Where the new DB is written (e.g. `<data dir>/dict.db.new`). Must not be the live DB.
+    /// Where the new DB is written (e.g. `<data dir>/dict.db.new`). Must not be the live DB
+    /// (named `dict.db`) nor lie inside `work_dir`: [`build_update`] refuses those.
     pub staging: PathBuf,
 }
 
@@ -140,6 +150,10 @@ pub fn build_update(
     progress: &mut dyn FnMut(Progress),
     cancel: &AtomicBool,
 ) -> Result<UpdateOutcome, Error> {
+    check_options(opts)?;
+    // Before anything is deleted: another window's run or waiting staging file stays alone.
+    // Declared before `guard`, so on an early return the files go before the lock does.
+    let running = lock::acquire(&opts.staging)?;
     let work = &opts.work_dir;
     let manifest_path = work.join("manifest.toml");
     // Armed from the start: whatever this run creates goes again on any early return.
@@ -187,6 +201,13 @@ pub fn build_update(
             cancel,
             || Ok(()),
         )?;
+        if entry.lines_kept == Some(0) {
+            return Err(Error::Incomplete(format!(
+                "{} has no Spanish or English entries (none of its {} lines was kept)",
+                entry.url,
+                entry.lines_read.unwrap_or(0)
+            )));
+        }
         bar.finished(index, entry.upstream_bytes);
         entries.push(entry);
     }
@@ -195,6 +216,7 @@ pub fn build_update(
     let import_opts = importer::ImportOptions {
         data_dir: work.clone(),
         out: opts.staging.clone(),
+        built_at: None,
     };
     let import_stats = importer::import(
         &import_opts,
@@ -214,6 +236,7 @@ pub fn build_update(
     if cancel.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
     }
+    verify_staging(&opts.staging)?;
 
     progress(Progress {
         stage: Stage::Cleanup,
@@ -222,10 +245,76 @@ pub fn build_update(
     // Keep the finished DB; the downloads and the manifest go when the guard drops.
     guard.staging = None;
     drop(guard);
+    running.keep();
     Ok(UpdateOutcome {
         staging: opts.staging.clone(),
         import_stats,
     })
+}
+
+/// Drops a finished but unwanted staging file (e.g. the user cancelled after the build
+/// finished) and releases the update lock that was kept for it.
+pub fn discard(outcome: &UpdateOutcome) {
+    let _ = fs::remove_file(&outcome.staging);
+    lock::release(&outcome.staging);
+}
+
+/// [`build_update`] deletes `staging` and everything in `work_dir` first: refuse a layout in
+/// which that would hit the live DB, the lock file or the staging file itself.
+fn check_options(opts: &UpdateOptions) -> Result<(), Error> {
+    let bad = |why: &str| {
+        Err(Error::BadOptions(format!(
+            "staging {} {why}",
+            opts.staging.display()
+        )))
+    };
+    match opts.staging.file_name().and_then(|n| n.to_str()) {
+        None => return bad("has no file name"),
+        Some(dict_core::DB_FILE_NAME) => return bad("is named like the live dictionary"),
+        Some(lock::LOCK_FILE_NAME) => return bad("is named like the update lock"),
+        Some(_) => {}
+    }
+    if opts.work_dir.as_os_str().is_empty() {
+        return Err(Error::BadOptions("the work dir is empty".into()));
+    }
+    if opts.staging.starts_with(&opts.work_dir) {
+        return bad("lies inside the work dir");
+    }
+    Ok(())
+}
+
+/// The new DB must open and hold data in both directions. Fixture-sized DBs pass; what fails
+/// is a DB a changed upstream format (e.g. a renamed field) emptied of one language, which
+/// would otherwise replace a working dictionary.
+fn verify_staging(staging: &Path) -> Result<(), Error> {
+    let dict = dict_core::Dict::open(staging)
+        .map_err(|e| Error::Incomplete(format!("the new dictionary cannot be opened: {e}")))?;
+    let exists = |sql: &str, arg: &str| -> Result<bool, Error> {
+        dict.connection()
+            .query_row(sql, [arg], |r| r.get(0))
+            .map_err(|e| Error::Incomplete(format!("the new dictionary cannot be read: {e}")))
+    };
+    for (lang, name) in [("es", "Spanish"), ("en", "English")] {
+        if !exists("SELECT EXISTS(SELECT 1 FROM entries WHERE lang = ?1)", lang)? {
+            return Err(Error::Incomplete(format!(
+                "the new dictionary has no {name} entries"
+            )));
+        }
+    }
+    for (source, dir) in [
+        ("gloss", "Spanish→English"),
+        ("wikt-translations", "English→Spanish"),
+    ] {
+        if !exists(
+            "SELECT EXISTS(SELECT 1 FROM translations WHERE source = ?1)",
+            source,
+        )? {
+            return Err(Error::Incomplete(format!(
+                "the new dictionary has no {dir} translations"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Removes what [`build_update`] created. `staging` (and its `.tmp`) only while armed, i.e. on
@@ -368,11 +457,26 @@ const SWAP_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(2
 /// way, a `live` that some process still has open without `FILE_SHARE_DELETE` (SQLite opens
 /// without it) makes the rename fail with a sharing violation (32), lock violation (33) or
 /// access denied (5): those are retried, nothing else is. Other platforms never retry.
+///
+/// Durability: `staging` is fsynced before the rename, and on Unix the directory after it
+/// (best effort: the rename has happened by then), so a power cut right after a swap cannot
+/// leave `live` pointing at pages that never reached the disk. A successful swap releases the
+/// update lock [`build_update`] kept for `staging`.
 pub fn swap_in(staging: &Path, live: &Path) -> Result<(), Error> {
+    // Write access: Windows' `FlushFileBuffers` needs it.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(staging)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| Error::io(staging, e))?;
     let mut attempt = 0;
     loop {
         match fs::rename(staging, live) {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                sync_parent_dir(live);
+                lock::release(staging);
+                return Ok(());
+            }
             Err(e) if attempt < SWAP_RETRIES && retryable(&e) => {
                 attempt += 1;
                 std::thread::sleep(SWAP_RETRY_DELAY);
@@ -380,6 +484,22 @@ pub fn swap_in(staging: &Path, live: &Path) -> Result<(), Error> {
             Err(e) => return Err(Error::io(live, e)),
         }
     }
+}
+
+/// Makes a rename into `path`'s directory durable (Unix; NTFS journals renames and Windows has
+/// no directory fsync). Errors are ignored: the rename already happened.
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        let _ = fs::File::open(dir).and_then(|d| d.sync_all());
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// A rename error that may go away once another handle to the file is closed.
@@ -414,6 +534,17 @@ pub enum Error {
     },
     #[error("bad sources.toml: {0}")]
     Sources(String),
+    /// Another app window (or another build in this process) is updating the dictionary, or
+    /// has a finished update waiting to be swapped in. Nothing was deleted.
+    #[error("another window is updating the dictionary; finish or close it first, then try again")]
+    Busy,
+    /// The download or the new DB is unusable (e.g. no entries of one language): the live
+    /// dictionary was kept.
+    #[error("the update was not installed: {0}")]
+    Incomplete(String),
+    /// [`UpdateOptions`] that would delete the wrong files.
+    #[error("bad update options: {0}")]
+    BadOptions(String),
     #[error(transparent)]
     Import(#[from] importer::Error),
 }

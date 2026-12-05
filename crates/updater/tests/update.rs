@@ -20,11 +20,12 @@ use updater::{Error, Progress, Sources, Stage, UpdateOptions, build_update, swap
 enum Reply {
     /// 200 with `body`. `content_length`: `Some(n)` sends that header (even if it is a lie),
     /// `None` sends none (the body then ends when the connection closes). With `stall`, only
-    /// the first `stall` bytes are sent, then the connection hangs for a while.
+    /// the first `stall.0` bytes are sent, then `stall.1` is set and the connection hangs for
+    /// a while.
     Body {
         body: Arc<Vec<u8>>,
         content_length: Option<u64>,
-        stall: Option<usize>,
+        stall: Option<(usize, Arc<AtomicBool>)>,
     },
     Status(u16),
     /// 302 to another path on the same server.
@@ -92,9 +93,10 @@ fn handle(mut stream: TcpStream, routes: &[(&'static str, Reply)]) -> std::io::R
             }
             write!(stream, "Connection: close\r\n\r\n")?;
             match stall {
-                Some(n) => {
+                Some((n, stalled)) => {
                     stream.write_all(&body[..n])?;
                     stream.flush()?;
+                    stalled.store(true, Ordering::Relaxed);
                     thread::sleep(Duration::from_secs(10));
                 }
                 None => stream.write_all(&body)?,
@@ -251,13 +253,14 @@ fn end_to_end_builds_a_db_with_provenance() {
 #[test]
 fn cancel_during_a_stalled_download_is_prompt_and_clean() {
     let (kaikki, oewn) = dumps();
+    let stalled = Arc::new(AtomicBool::new(false));
     let base = serve(vec![
         (
             "/kaikki",
             Reply::Body {
                 body: Arc::clone(kaikki),
                 content_length: Some(kaikki.len() as u64),
-                stall: Some(kaikki.len() / 2),
+                stall: Some((kaikki.len() / 2, Arc::clone(&stalled))),
             },
         ),
         ("/oewn", ok(oewn)),
@@ -265,10 +268,18 @@ fn cancel_during_a_stalled_download_is_prompt_and_clean() {
     let dir = scratch("cancel-dl");
     let opts = options(&dir, &base);
     let cancel = Arc::new(AtomicBool::new(false));
+    // Cancel only once the server has sent its part and hangs, so the cancel really has to
+    // interrupt a stalled read (and a bit later, so the client is blocked in it).
     let setter = {
         let cancel = Arc::clone(&cancel);
+        let stalled = Arc::clone(&stalled);
         thread::spawn(move || {
-            thread::sleep(Duration::from_millis(500));
+            let start = Instant::now();
+            while !stalled.load(Ordering::Relaxed) {
+                assert!(start.elapsed() < Duration::from_secs(10), "never stalled");
+                thread::sleep(Duration::from_millis(10));
+            }
+            thread::sleep(Duration::from_millis(200));
             cancel.store(true, Ordering::Relaxed);
             Instant::now()
         })
@@ -276,6 +287,7 @@ fn cancel_during_a_stalled_download_is_prompt_and_clean() {
     let res = build_update(&opts, &mut |_| {}, &cancel);
     let returned = Instant::now();
     let cancelled_at = setter.join().unwrap();
+    assert!(stalled.load(Ordering::Relaxed));
     assert!(matches!(res, Err(Error::Cancelled)), "{res:?}");
     assert!(
         returned.duration_since(cancelled_at) < Duration::from_secs(2),
@@ -526,14 +538,10 @@ fn http_errors_are_reported_and_clean() {
 
 #[test]
 fn unreachable_server_is_a_network_error() {
-    // Bind and drop: nothing listens on that port any more.
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // Port 0 can never be connected to. (A port bound and dropped here could be taken by
+    // another test's server in the meantime.)
     let dir = scratch("unreachable");
-    let opts = options(&dir, &format!("http://127.0.0.1:{port}"));
+    let opts = options(&dir, "http://127.0.0.1:0");
     let (res, _) = run(&opts);
     assert!(matches!(res, Err(Error::Network { .. })), "{res:?}");
     assert_clean(&opts);
@@ -554,6 +562,170 @@ fn work_dir_with_other_files_is_kept() {
     );
     assert!(opts.work_dir.join("unrelated.txt").exists());
     assert!(!opts.work_dir.join("kaikki-es-en.jsonl.gz.part").exists());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Gzipped JSONL of `lines`.
+fn kaikki_gz(tag: &str, lines: Vec<String>) -> Arc<Vec<u8>> {
+    let dir = scratch(&format!("gz-{tag}"));
+    let path = dir.join("k.gz");
+    fixtures::kaikki::write_jsonl_gz(lines, &path).unwrap();
+    let bytes = fs::read(&path).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    Arc::new(bytes)
+}
+
+/// The fixture lines whose top-level `lang_code` is `lang`.
+fn lines_of(lang: &str) -> Vec<String> {
+    fixtures::kaikki::fixture_lines(None)
+        .into_iter()
+        .filter(|l| {
+            serde_json::from_str::<serde_json::Value>(l).is_ok_and(|v| v["lang_code"] == lang)
+        })
+        .collect()
+}
+
+/// Runs an update over `kaikki`/`oewn` next to a live `dict.db`; returns the error, after
+/// checking that nothing of the run is left and the live DB is unchanged.
+fn failed_update(tag: &str, kaikki: &Arc<Vec<u8>>, oewn: &Arc<Vec<u8>>) -> Error {
+    let base = serve(vec![("/kaikki", ok(kaikki)), ("/oewn", ok(oewn))]);
+    let dir = scratch(tag);
+    let live = dir.join("dict.db");
+    fs::write(&live, b"old db").unwrap();
+    let opts = options(&dir, &base);
+    let (res, _) = run(&opts);
+    let err = res.expect_err("the update should fail");
+    assert_clean(&opts);
+    assert_eq!(fs::read(&live).unwrap(), b"old db", "{tag}");
+    fs::remove_dir_all(&dir).unwrap();
+    err
+}
+
+#[test]
+fn importer_failure_on_downloaded_data_is_clean() {
+    let (kaikki, _) = dumps();
+    // A complete, valid gzip download whose XML is not WordNet: the importer fails.
+    let dir = scratch("bad-oewn-gz");
+    let path = dir.join("o.xml.gz");
+    fixtures::wordnet::write_xml_gz("<LexicalResource><Lexicon>", &path).unwrap();
+    let oewn = Arc::new(fs::read(&path).unwrap());
+    fs::remove_dir_all(&dir).unwrap();
+    let err = failed_update("bad-oewn", kaikki, &oewn);
+    assert!(
+        matches!(err, Error::Import(importer::Error::Xml { .. })),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn a_dump_that_keeps_no_lines_is_refused() {
+    let (_, oewn) = dumps();
+    // As if kaikki renamed `lang_code`: the filter keeps nothing.
+    let renamed: Vec<String> = lines_of("es")
+        .into_iter()
+        .map(|l| l.replace("\"lang_code\"", "\"language_code\""))
+        .collect();
+    let err = failed_update("keeps-none", &kaikki_gz("keeps-none", renamed), oewn);
+    assert!(matches!(err, Error::Incomplete(_)), "{err:?}");
+    assert!(err.to_string().contains("no Spanish or English"), "{err}");
+}
+
+#[test]
+fn a_dump_without_english_lines_is_refused() {
+    let (_, oewn) = dumps();
+    // Only the Spanish half survives: English entries still come from WordNet, but the new DB
+    // would have no English→Spanish translations.
+    let err = failed_update("no-english", &kaikki_gz("no-english", lines_of("es")), oewn);
+    assert!(matches!(err, Error::Incomplete(_)), "{err:?}");
+    assert!(err.to_string().contains("English→Spanish"), "{err}");
+}
+
+#[test]
+fn a_dump_without_spanish_lines_is_refused() {
+    let (_, oewn) = dumps();
+    let err = failed_update("no-spanish", &kaikki_gz("no-spanish", lines_of("en")), oewn);
+    assert!(matches!(err, Error::Incomplete(_)), "{err:?}");
+    assert!(err.to_string().contains("no Spanish entries"), "{err}");
+}
+
+#[test]
+fn staging_that_would_hit_the_live_db_or_work_files_is_refused() {
+    let dir = scratch("bad-opts");
+    let base = "http://127.0.0.1:0";
+    let live = dir.join("dict.db");
+    fs::write(&live, b"old db").unwrap();
+    let mut opts = options(&dir, base);
+    opts.staging = live.clone();
+    let (res, _) = run(&opts);
+    assert!(matches!(res, Err(Error::BadOptions(_))), "{res:?}");
+    assert_eq!(fs::read(&live).unwrap(), b"old db");
+
+    let mut opts = options(&dir, base);
+    opts.staging = opts.work_dir.join("new.db");
+    let (res, _) = run(&opts);
+    assert!(matches!(res, Err(Error::BadOptions(_))), "{res:?}");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Opens `<dir>/update.lock` the way another process would and tries to lock it.
+fn try_lock_from_outside(dir: &Path) -> Result<fs::File, fs::TryLockError> {
+    let f = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("update.lock"))
+        .unwrap();
+    f.try_lock().map(|()| f)
+}
+
+#[test]
+fn a_locked_data_dir_is_left_alone() {
+    let dir = scratch("locked");
+    let opts = options(&dir, "http://127.0.0.1:0");
+    // Another window's waiting staging file and running download.
+    fs::write(&opts.staging, b"theirs").unwrap();
+    fs::create_dir_all(&opts.work_dir).unwrap();
+    let part = opts.work_dir.join("kaikki-es-en.jsonl.gz.part");
+    fs::write(&part, b"theirs").unwrap();
+    let other = try_lock_from_outside(&dir).unwrap();
+    let (res, seen) = run(&opts);
+    assert!(matches!(res, Err(Error::Busy)), "{res:?}");
+    assert!(res.unwrap_err().to_string().contains("another window"));
+    assert!(seen.is_empty());
+    assert_eq!(fs::read(&opts.staging).unwrap(), b"theirs");
+    assert_eq!(fs::read(&part).unwrap(), b"theirs");
+    drop(other);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_lock_is_kept_until_the_staging_file_is_swapped_in() {
+    let (kaikki, oewn) = dumps();
+    let base = serve(vec![("/kaikki", ok(kaikki)), ("/oewn", ok(oewn))]);
+    let dir = scratch("lock-kept");
+    let opts = options(&dir, &base);
+    let first = run(&opts).0.unwrap();
+    assert!(first.staging.exists());
+    // Another process cannot start an update that would delete the waiting staging file...
+    assert!(matches!(
+        try_lock_from_outside(&dir),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    // ...while this process may build again (e.g. after a failed swap and a new request).
+    let outcome = run(&opts).0.unwrap();
+    let live = dir.join("dict.db");
+    swap_in(&outcome.staging, &live).unwrap();
+    dict_core::Dict::open(&live).unwrap();
+    drop(try_lock_from_outside(&dir).expect("released after the swap"));
+
+    // A failed run releases it too, and so does `discard`.
+    let (res, _) = run(&options(&dir, "http://127.0.0.1:0"));
+    assert!(matches!(res, Err(Error::Network { .. })), "{res:?}");
+    drop(try_lock_from_outside(&dir).expect("released after a failed run"));
+    let outcome = run(&opts).0.unwrap();
+    updater::discard(&outcome);
+    assert!(!outcome.staging.exists());
+    drop(try_lock_from_outside(&dir).expect("released after discard"));
     fs::remove_dir_all(&dir).unwrap();
 }
 

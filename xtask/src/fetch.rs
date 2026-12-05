@@ -63,7 +63,9 @@ pub fn run(root: &Path, args: &FetchArgs) -> Result<()> {
             None => eprintln!("    downloading {}", source.url),
         }
         let mut printer = Printer::new();
-        let entry = updater::fetch_source(
+        // The entry the hook removed, to put back if the file is not replaced after all.
+        let mut removed: Option<FileEntry> = None;
+        let fetched = updater::fetch_source(
             source,
             args.input.as_deref(),
             &raw_dir,
@@ -72,13 +74,30 @@ pub fn run(root: &Path, args: &FetchArgs) -> Result<()> {
             || {
                 // The stored file is about to change: drop its old entry first, so the manifest
                 // never describes a file that is no longer there.
+                removed = manifest.files.iter().find(|f| f.id == source.id).cloned();
                 if manifest.remove(&source.id) {
                     manifest.save(&manifest_path)?;
                 }
                 Ok(())
             },
-        )
-        .with_context(|| format!("source `{}`", source.id))?;
+        );
+        let entry = match fetched {
+            Ok(entry) => entry,
+            Err(e) => {
+                // The rename (or the hook's own save) failed: the old file is still in place,
+                // so its entry must stay too.
+                if let Some(old) = removed {
+                    manifest.upsert(old);
+                    if let Err(save_err) = manifest.save(&manifest_path) {
+                        eprintln!(
+                            "    could not restore the manifest entry for `{}`: {save_err}",
+                            source.id
+                        );
+                    }
+                }
+                return Err(e).with_context(|| format!("source `{}`", source.id));
+            }
+        };
         printer.finish_line(entry.upstream_bytes);
         // Merge into the manifest right away, so a later failure keeps earlier successes.
         manifest.upsert(entry.clone());
@@ -165,6 +184,80 @@ mod tests {
     fn human_sizes() {
         assert_eq!(human(999), "999.0 B");
         assert_eq!(human(2_900_000_000), "2.9 GB");
+    }
+
+    /// A scratch workspace root, removed on drop (also when a test panics).
+    struct TempRoot(PathBuf);
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const TEST_SOURCES: &str = r#"
+[[source]]
+id = "plain"
+name = "Plain"
+url = "https://example.invalid/plain.xml.gz"
+file = "plain.xml.gz"
+license = "CC0"
+homepage = "https://example.invalid"
+attribution = "nobody"
+used_for = ["en-synonyms"]
+"#;
+
+    fn old_entry() -> FileEntry {
+        FileEntry {
+            id: "plain".into(),
+            url: "old".into(),
+            file: "plain.xml.gz".into(),
+            fetched_at_unix: 1,
+            last_modified: None,
+            upstream_sha256: "aa".into(),
+            upstream_bytes: 1,
+            sha256: "aa".into(),
+            bytes: 1,
+            filter: None,
+            lines_read: None,
+            lines_kept: None,
+            parse_errors: None,
+            translations_dropped: None,
+        }
+    }
+
+    #[test]
+    fn a_failed_replace_keeps_the_old_manifest_entry() {
+        use std::io::Write as _;
+        let root =
+            TempRoot(std::env::temp_dir().join(format!("xtask-fetch-run-{}", std::process::id())));
+        let _ = fs::remove_dir_all(&root.0);
+        let raw = root.0.join("data/raw");
+        fs::create_dir_all(&raw).unwrap();
+        fs::write(root.0.join("data/sources.toml"), TEST_SOURCES).unwrap();
+        // A non-empty directory where the file belongs makes the final rename fail, after the
+        // before-replace hook has dropped the entry.
+        let blocker = raw.join("plain.xml.gz");
+        fs::create_dir_all(blocker.join("inner")).unwrap();
+        let manifest_path = raw.join("manifest.toml");
+        let mut manifest = Manifest::default();
+        manifest.upsert(old_entry());
+        manifest.save(&manifest_path).unwrap();
+        let input = root.0.join("input.gz");
+        let mut enc = flate2::write::GzEncoder::new(
+            fs::File::create(&input).unwrap(),
+            flate2::Compression::fast(),
+        );
+        enc.write_all(b"<LexicalResource/>").unwrap();
+        enc.finish().unwrap();
+
+        let args = FetchArgs {
+            only: vec!["plain".into()],
+            input: Some(input),
+        };
+        assert!(run(&root.0, &args).is_err());
+        assert_eq!(Manifest::load(&manifest_path).unwrap(), manifest);
+        assert!(!raw.join("plain.xml.gz.part").exists());
     }
 
     #[test]

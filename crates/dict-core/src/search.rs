@@ -36,6 +36,9 @@ use crate::{Dict, Error, fold, forms, sql};
 pub const PREFIX_HITS: usize = 30;
 /// Most full-text hits (tier 5) in a [`LookupResult`].
 pub const FULLTEXT_HITS: usize = 50;
+/// Most inflected-form → lemma hits (tier 3) in a [`LookupResult`], and most lemma
+/// suggestions in [`Dict::complete`].
+pub const FORM_HITS: usize = 50;
 /// Most reverse-index hits in a [`LookupResult`].
 pub const REVERSE_HITS: usize = 100;
 /// Most terms used from a full-text query; the rest are ignored.
@@ -136,6 +139,15 @@ impl LookupResult {
     pub fn best(&self) -> Option<&Hit> {
         self.hits.first()
     }
+
+    /// The entry to open first: the best hit, else the first reverse hit (EN→ES with no
+    /// English headword). The GUI's first selectable row follows the same rule.
+    pub fn first_entry(&self) -> Option<&EntrySummary> {
+        self.hits
+            .first()
+            .map(|h| &h.entry)
+            .or_else(|| self.reverse.first().map(|r| &r.entry))
+    }
 }
 
 /// One autocomplete suggestion.
@@ -211,9 +223,10 @@ pub fn fts_query(input: &str) -> Option<String> {
 impl Dict {
     /// Ranked lookup of `query` in direction `dir` (see the module docs for the tiers).
     ///
-    /// An empty or whitespace-only query gives an empty result, not an error. Tier 4 is
-    /// capped at [`PREFIX_HITS`], tier 5 at [`FULLTEXT_HITS`], the reverse hits at
-    /// [`REVERSE_HITS`].
+    /// An empty or whitespace-only query gives an empty result, not an error. Tier 3 is
+    /// capped at [`FORM_HITS`], tier 4 at [`PREFIX_HITS`], tier 5 at [`FULLTEXT_HITS`], the
+    /// reverse hits at [`REVERSE_HITS`]. The reverse index is searched with
+    /// [`crate::reverse_key`] of the query, the key the importer stores (`to sing` → `sing`).
     pub fn lookup(&self, query: &str, dir: Direction) -> Result<LookupResult, Error> {
         let mut res = LookupResult {
             query: query.to_owned(),
@@ -257,14 +270,7 @@ impl Dict {
         }
 
         // Tier 3: inflected form → lemma.
-        let mut lemmas = self.form_lemmas(&q_key, &qf, lang, &seen)?;
-        lemmas.sort_by(|a, b| {
-            (!a.exact, Reverse(a.row.s.n_senses), a.row.tiebreak()).cmp(&(
-                !b.exact,
-                Reverse(b.row.s.n_senses),
-                b.row.tiebreak(),
-            ))
-        });
+        let lemmas = self.form_lemmas(&q_key, &qf, lang, &seen)?;
         for l in lemmas {
             seen.insert(l.row.s.id);
             res.hits.push(Hit {
@@ -293,7 +299,10 @@ impl Dict {
         }
 
         if dir == Direction::EnEs {
-            res.reverse = self.reverse_hits(&qf)?;
+            let key = crate::reverse_key(q);
+            if !key.is_empty() {
+                res.reverse = self.reverse_hits(&key)?;
+            }
         }
         Ok(res)
     }
@@ -339,14 +348,7 @@ impl Dict {
                 });
             }
         }
-        let mut lemmas = self.form_lemmas(&q_key, &qf, lang, &HashSet::new())?;
-        lemmas.sort_by(|a, b| {
-            (!a.exact, Reverse(a.row.s.n_senses), a.row.tiebreak()).cmp(&(
-                !b.exact,
-                Reverse(b.row.s.n_senses),
-                b.row.tiebreak(),
-            ))
-        });
+        let lemmas = self.form_lemmas(&q_key, &qf, lang, &HashSet::new())?;
         for l in lemmas {
             if words.insert(l.row.s.word.clone()) {
                 out.push(Completion {
@@ -384,42 +386,18 @@ impl Dict {
             return Ok(Vec::new());
         }
         let lang = dir.source_lang();
-        // Fetch extra senses so that `limit` distinct entries survive the grouping.
-        let sense_limit = i64::try_from(limit.saturating_mul(4)).unwrap_or(i64::MAX);
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut st = self.connection().prepare_cached(sql::FULLTEXT)?;
-        let mut best: Vec<(Row, String, f64)> = Vec::new();
-        let mut index: HashMap<EntryId, usize> = HashMap::new();
-        let rows = st.query_map((fq.as_str(), lang.as_str(), sense_limit), |r| {
-            Ok((
-                Row::from_row(r)?,
-                r.get::<_, String>(7)?,
-                r.get::<_, f64>(8)?,
-            ))
-        })?;
-        for row in rows {
-            let (row, gloss, rank) = row?;
-            // Rows come best rank first: the first sense seen per entry is its best.
-            if index.contains_key(&row.s.id) {
-                continue;
-            }
-            index.insert(row.s.id, best.len());
-            best.push((row, gloss, rank));
-        }
-        best.sort_by(|a, b| {
-            a.2.total_cmp(&b.2)
-                .then_with(|| Reverse(a.0.s.n_senses).cmp(&Reverse(b.0.s.n_senses)))
-                .then_with(|| a.0.tiebreak().cmp(&b.0.tiebreak()))
-        });
-        Ok(best
-            .into_iter()
-            .take(limit)
-            .map(|(row, gloss, _)| Hit {
-                entry: row.s,
+        // One row per entry, already ranked (see `sql::FULLTEXT`).
+        let rows = st.query_map((fq.as_str(), lang.as_str(), limit), |r| {
+            Ok(Hit {
+                entry: EntrySummary::from_row(r, 0)?,
                 tier: Tier::FullText,
                 forms: Vec::new(),
-                snippet: Some(gloss),
+                snippet: Some(r.get(7)?),
             })
-            .collect())
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Entries of `lang` with `word_fold = qf`.
@@ -429,8 +407,13 @@ impl Dict {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// The lemmas (entries of `lang`, not in `skip`) that `qf` is an inflected form of.
-    /// `q_key` is the [`exact_key`] of the raw query.
+    /// The lemmas (entries of `lang`, not in `skip`) that `qf` is an inflected form of,
+    /// ranked: reached through a form spelled like the query first, then more senses, then
+    /// the stable tiebreak. At most [`FORM_HITS`]. `q_key` is the [`exact_key`] of the raw
+    /// query.
+    ///
+    /// One `forms` lookup and one `entries` lookup, whatever the number of lemmas (common
+    /// forms such as `se` or `la` point at many).
     fn form_lemmas(
         &self,
         q_key: &str,
@@ -439,54 +422,65 @@ impl Dict {
         skip: &HashSet<EntryId>,
     ) -> Result<Vec<Lemma>, Error> {
         let form_rows = forms::lookup_by_fold(self.connection(), qf)?;
-        if form_rows.is_empty() {
-            return Ok(Vec::new());
-        }
-        // entry -> [(form, tag sets)], in first-seen order.
-        let mut by_entry: Vec<(i64, Vec<FormSets>)> = Vec::new();
+        // entry -> [(form, tag sets)].
+        let mut by_entry: HashMap<i64, Vec<FormSets>> = HashMap::new();
         for fr in form_rows {
             if skip.contains(&EntryId(fr.entry_id)) {
                 continue;
             }
-            let pos = match by_entry.iter().position(|e| e.0 == fr.entry_id) {
-                Some(p) => p,
-                None => {
-                    by_entry.push((fr.entry_id, Vec::new()));
-                    by_entry.len() - 1
-                }
-            };
-            let forms = &mut by_entry[pos].1;
+            let forms = by_entry.entry(fr.entry_id).or_default();
             match forms.iter_mut().find(|f| f.0 == fr.form) {
                 Some(f) => f.1.push(fr.tags),
                 None => forms.push((fr.form, vec![fr.tags])),
             }
         }
-        let mut st = self.connection().prepare_cached(sql::BY_ID)?;
-        let mut out = Vec::with_capacity(by_entry.len());
-        for (id, forms) in by_entry {
-            let Some(row) = st.query_row([id], Row::from_row).optional()? else {
-                continue;
-            };
-            if row.s.lang != lang {
-                continue;
-            }
-            let mut matches: Vec<FormMatch> = forms
-                .into_iter()
-                .map(|(form, sets)| FormMatch {
-                    form,
-                    tag_sets: merge_tag_sets(sets),
-                })
-                .collect();
-            // Forms spelled like the query first.
-            matches.sort_by_key(|m| exact_key(&m.form) != q_key);
-            let exact = matches.first().is_some_and(|m| exact_key(&m.form) == q_key);
-            out.push(Lemma {
-                row,
-                forms: matches,
-                exact,
-            });
+        if by_entry.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(out)
+        let ids = format!(
+            "[{}]",
+            by_entry
+                .keys()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let mut st = self.connection().prepare_cached(sql::LEMMAS)?;
+        let mut ranked: Vec<(bool, Row)> = Vec::with_capacity(by_entry.len());
+        for row in st.query_map((ids.as_str(), lang.as_str()), Row::from_row)? {
+            let row = row?;
+            let exact = by_entry
+                .get(&row.s.id.0)
+                .is_some_and(|f| f.iter().any(|(form, _)| exact_key(form) == q_key));
+            ranked.push((exact, row));
+        }
+        ranked.sort_by(|(ea, a), (eb, b)| {
+            (!ea, Reverse(a.s.n_senses), a.tiebreak()).cmp(&(
+                !eb,
+                Reverse(b.s.n_senses),
+                b.tiebreak(),
+            ))
+        });
+        ranked.truncate(FORM_HITS);
+        Ok(ranked
+            .into_iter()
+            .map(|(_, row)| {
+                let forms = by_entry.remove(&row.s.id.0).unwrap_or_default();
+                let mut matches: Vec<FormMatch> = forms
+                    .into_iter()
+                    .map(|(form, sets)| FormMatch {
+                        form,
+                        tag_sets: merge_tag_sets(sets),
+                    })
+                    .collect();
+                // Forms spelled like the query first.
+                matches.sort_by_key(|m| exact_key(&m.form) != q_key);
+                Lemma {
+                    row,
+                    forms: matches,
+                }
+            })
+            .collect())
     }
 
     /// The prefix matches of `qf` in `lang`, ranked: folded word equal to `qf` first, then
@@ -556,10 +550,10 @@ impl Dict {
         }
     }
 
-    /// EN→ES secondary source: Spanish entries whose gloss terms fold to `qf`.
-    fn reverse_hits(&self, qf: &str) -> Result<Vec<ReverseHit>, Error> {
+    /// EN→ES secondary source: Spanish entries whose gloss terms have the reverse key `key`.
+    fn reverse_hits(&self, key: &str) -> Result<Vec<ReverseHit>, Error> {
         let mut st = self.connection().prepare_cached(sql::REVERSE)?;
-        let rows = st.query_map([qf], |r| {
+        let rows = st.query_map([key], |r| {
             Ok((Row::from_row(r)?, r.get::<_, Option<u32>>(7)?))
         })?;
         let mut hits: Vec<(Row, Vec<u32>)> = Vec::new();
@@ -601,8 +595,6 @@ type FormSets = (String, Vec<Vec<String>>);
 struct Lemma {
     row: Row,
     forms: Vec<FormMatch>,
-    /// Some form is spelled like the query (ignoring case).
-    exact: bool,
 }
 
 #[cfg(test)]
@@ -876,7 +868,10 @@ mod tests {
         let d = mem_dict_with(&[("es", "a", 1), ("en", "b", 1)], false);
         for (name, plan) in d.query_plans().unwrap() {
             for line in &plan {
-                let full_scan = line.starts_with("SCAN ") && !line.contains("VIRTUAL TABLE");
+                // A scan of a subquery (the fulltext window) reads rows already selected.
+                let full_scan = line.starts_with("SCAN ")
+                    && !line.contains("VIRTUAL TABLE")
+                    && !line.starts_with("SCAN (subquery-");
                 assert!(!full_scan, "{name}: {plan:?}");
             }
             assert!(
@@ -885,10 +880,24 @@ mod tests {
                 "{name}: {plan:?}"
             );
             if name == "fulltext" {
-                // FTS drives; the rest are primary-key lookups.
-                assert!(plan[0].contains("VIRTUAL TABLE"), "{plan:?}");
+                // FTS drives (after the subquery co-routine headers); the rest are
+                // primary-key lookups.
+                let fts = plan
+                    .iter()
+                    .position(|l| !l.starts_with("CO-ROUTINE"))
+                    .unwrap();
+                assert!(plan[fts].contains("VIRTUAL TABLE"), "{plan:?}");
                 assert!(
-                    plan[1..3].iter().all(|l| l.contains("PRIMARY KEY")),
+                    plan[fts + 1..fts + 3]
+                        .iter()
+                        .all(|l| l.contains("PRIMARY KEY")),
+                    "{plan:?}"
+                );
+            }
+            if name == "lemmas" {
+                assert!(
+                    plan.iter()
+                        .any(|l| l.starts_with("SEARCH e USING INTEGER PRIMARY KEY")),
                     "{plan:?}"
                 );
             }
@@ -919,5 +928,160 @@ mod tests {
         assert_eq!(exact_key("Año"), exact_key("año"));
         assert_ne!(exact_key("ano"), exact_key("año"));
         assert_eq!(exact_key("an\u{303}o"), exact_key("año"));
+    }
+
+    /// Adds a `forms` row: `form` (with `tags`, space-separated) is a form of entry `entry`.
+    fn add_form(d: &Dict, entry: i64, form: &str, tags: &str) {
+        let c = d.connection();
+        let ts: Option<i64> = c
+            .query_row("SELECT id FROM tagsets WHERE tags = ?1", [tags], |r| {
+                r.get(0)
+            })
+            .optional()
+            .unwrap();
+        let ts = match ts {
+            Some(ts) => ts,
+            None => {
+                c.execute("INSERT INTO tagsets(tags) VALUES (?1)", [tags])
+                    .unwrap();
+                c.last_insert_rowid()
+            }
+        };
+        let g: i64 = c
+            .query_row("SELECT coalesce(max(id), 0) + 1 FROM taggroups", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        c.execute("INSERT INTO taggroups(id, tagset) VALUES (?1, ?2)", (g, ts))
+            .unwrap();
+        let ord: i64 = c
+            .query_row(
+                "SELECT count(*) FROM forms WHERE entry_id = ?1",
+                [entry],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let ff = fold(form);
+        let ff = (ff != form).then_some(ff);
+        c.execute(
+            "INSERT INTO forms(entry_id, ord, form, form_fold, taggroup) VALUES (?1, ?2, ?3, ?4, ?5)",
+            (entry, ord, form, ff, g),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn form_lemmas_ranked_and_capped() {
+        // 60 Spanish lemmas share the form `se` (n_senses 1..=60), plus an English one.
+        let words: Vec<String> = (1..=60).map(|i| format!("verbo{i:02}")).collect();
+        let mut rows: Vec<(&str, &str, u32)> = words
+            .iter()
+            .enumerate()
+            .map(|(i, w)| ("es", w.as_str(), i as u32 + 1))
+            .collect();
+        rows.push(("en", "see", 99));
+        rows.extend([("es", "ano", 1), ("es", "año", 5)]);
+        let d = mem_dict(&rows);
+        for id in 1..=61 {
+            add_form(&d, id, "se", "");
+        }
+        add_form(&d, 62, "anos", "plural");
+        add_form(&d, 63, "años", "plural");
+        let res = d.lookup("se", Direction::EsEn).unwrap();
+        let form_hits: Vec<&Hit> = res.hits.iter().filter(|h| h.tier == Tier::Form).collect();
+        assert_eq!(form_hits.len(), FORM_HITS);
+        // More senses first; the English lemma is left out.
+        assert_eq!(form_hits[0].entry.word, "verbo60");
+        assert_eq!(form_hits[FORM_HITS - 1].entry.word, "verbo11");
+        assert!(form_hits.iter().all(|h| h.entry.lang == Lang::Es));
+        assert_eq!(form_hits[0].forms[0].form, "se");
+        assert_eq!(form_hits[0].forms[0].label(), "form of");
+        // Completion suggests the same lemmas, capped too.
+        let c = d.complete("se", Direction::EsEn, 100).unwrap();
+        assert_eq!(c.iter().filter(|c| c.form.is_some()).count(), FORM_HITS);
+        // Spelled like the query beats more senses: `anos` → `ano` before `año`.
+        let res = d.lookup("anos", Direction::EsEn).unwrap();
+        let w: Vec<&str> = res.hits.iter().map(|h| h.entry.word.as_str()).collect();
+        assert_eq!(w, ["ano", "año"]);
+        assert_eq!(res.hits[1].forms[0].form, "años");
+        assert_eq!(res.hits[1].forms[0].tag_sets, [vec!["plural".to_owned()]]);
+    }
+
+    #[test]
+    fn fulltext_returns_limit_distinct_entries() {
+        // Entry 1 has many matching senses that all outrank the others' senses: grouping
+        // after a sense LIMIT would leave only entry 1.
+        let d = mem_dict(&[
+            ("es", "perro", 20),
+            ("es", "can", 1),
+            ("es", "chucho", 3),
+            ("es", "pichicho", 3),
+            ("en", "dog", 1),
+        ]);
+        let c = d.connection();
+        let mut id = 0;
+        let mut sense = |entry: i64, gloss: &str| {
+            id += 1;
+            c.execute(
+                "INSERT INTO senses(id, entry_id, ord, gloss) VALUES (?1, ?2, ?1, ?3)",
+                (id, entry, gloss),
+            )
+            .unwrap();
+        };
+        for _ in 0..20 {
+            sense(1, "dog");
+        }
+        for e in [2, 3, 4] {
+            sense(e, "a dog of some kind");
+            sense(e, "a dog of some kind");
+        }
+        sense(5, "dog");
+        c.execute("INSERT INTO gloss_fts(gloss_fts) VALUES('rebuild')", [])
+            .unwrap();
+        let hits = d.fulltext("dog", Direction::EsEn, 3).unwrap();
+        let w: Vec<&str> = hits.iter().map(|h| h.entry.word.as_str()).collect();
+        // Equal rank: more senses first, then the folded word.
+        assert_eq!(w, ["perro", "chucho", "pichicho"]);
+        assert!(hits.iter().all(|h| h.tier == Tier::FullText));
+        assert_eq!(hits[1].snippet.as_deref(), Some("a dog of some kind"));
+        assert_eq!(d.fulltext("dog", Direction::EsEn, 10).unwrap().len(), 4);
+        assert!(d.fulltext("dog", Direction::EsEn, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn reverse_hits_use_the_shared_key() {
+        let d = mem_dict(&[("es", "cantar", 3), ("es", "sol", 1)]);
+        let c = d.connection();
+        for (entry, term) in [(1, "sing"), (2, "Sun")] {
+            c.execute(
+                "INSERT INTO translations(entry_id, target_lang, term, term_fold, source) \
+                 VALUES (?1, 'en', ?2, ?3, 'gloss')",
+                (entry, term, crate::reverse_key(term)),
+            )
+            .unwrap();
+        }
+        let rev = |q: &str| -> Vec<String> {
+            d.lookup(q, Direction::EnEs)
+                .unwrap()
+                .reverse
+                .into_iter()
+                .map(|r| r.entry.word)
+                .collect()
+        };
+        for q in ["sing", "to sing", "To Sing.", " to  sing "] {
+            assert_eq!(rev(q), ["cantar"], "{q:?}");
+        }
+        assert_eq!(rev("the sun"), ["sol"]);
+        assert!(rev("to").is_empty());
+        // No English headword: the first entry is the first reverse hit.
+        let r = d.lookup("to sing", Direction::EnEs).unwrap();
+        assert!(r.best().is_none());
+        assert_eq!(r.first_entry().map(|e| e.word.as_str()), Some("cantar"));
+        assert!(
+            d.lookup("zzz", Direction::EnEs)
+                .unwrap()
+                .first_entry()
+                .is_none()
+        );
     }
 }

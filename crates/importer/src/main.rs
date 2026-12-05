@@ -82,6 +82,7 @@ fn build(data: PathBuf, out: PathBuf) -> anyhow::Result<()> {
     let opts = ImportOptions {
         data_dir: data,
         out: out.clone(),
+        built_at: None,
     };
     let stats = importer::import(&opts, &mut on_progress, &cancel)
         .with_context(|| format!("import into {}", out.display()))?;

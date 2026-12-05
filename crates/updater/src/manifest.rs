@@ -4,7 +4,7 @@
 //! work dir for [`crate::build_update`]); the importer copies it into `meta` for provenance.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,13 @@ struct RawSource {
     used_for: Vec<String>,
 }
 
+/// `.part` and `.tmp` names belong to the downloader's and `Manifest::save`'s scratch files
+/// (this also covers `manifest.toml.tmp`).
+fn has_reserved_suffix(file: &str) -> bool {
+    let lower = file.to_ascii_lowercase();
+    lower.ends_with(".part") || lower.ends_with(".tmp")
+}
+
 pub(crate) fn parse_sources(text: &str) -> Result<Sources, Error> {
     let raw: RawSources = toml::from_str(text).map_err(|e| Error::Sources(e.to_string()))?;
     let mut sources = Vec::with_capacity(raw.sources.len());
@@ -53,7 +60,8 @@ pub(crate) fn parse_sources(text: &str) -> Result<Sources, Error> {
             || s.file.contains(['/', '\\', ':'])
             || s.file == "."
             || s.file == ".."
-            || s.file == "manifest.toml"
+            || s.file.eq_ignore_ascii_case("manifest.toml")
+            || has_reserved_suffix(&s.file)
         {
             return Err(Error::Sources(format!(
                 "source `{}`: `file` must be a plain file name, got `{}`",
@@ -62,7 +70,7 @@ pub(crate) fn parse_sources(text: &str) -> Result<Sources, Error> {
         }
         if sources
             .iter()
-            .any(|o: &Source| o.id == s.id || o.file == s.file)
+            .any(|o: &Source| o.id == s.id || o.file.eq_ignore_ascii_case(&s.file))
         {
             return Err(Error::Sources(format!(
                 "duplicate source id or file: `{}`",
@@ -155,7 +163,13 @@ impl Manifest {
             source: io::Error::other(e.to_string()),
         })?;
         let tmp = Self::tmp_path(path);
-        let res = fs::write(&tmp, text)
+        let write = || -> io::Result<()> {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(text.as_bytes())?;
+            // The data must reach the disk before the rename can.
+            f.sync_all()
+        };
+        let res = write()
             .map_err(|e| Error::io(&tmp, e))
             .and_then(|()| fs::rename(&tmp, path).map_err(|e| Error::io(path, e)));
         if res.is_err() {
@@ -166,13 +180,41 @@ impl Manifest {
 
     /// The temp file [`Manifest::save`] writes first.
     pub fn tmp_path(path: &Path) -> std::path::PathBuf {
-        path.with_extension("toml.tmp")
+        let mut name = path.as_os_str().to_owned();
+        name.push(".tmp");
+        name.into()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A scratch dir removed on drop (also when a test panics).
+    struct TestDir(std::path::PathBuf);
+
+    impl TestDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("updater-manifest-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl std::ops::Deref for TestDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     fn entry(id: &str, bytes: u64) -> FileEntry {
         FileEntry {
@@ -220,9 +262,7 @@ mod tests {
 
     #[test]
     fn save_load_roundtrip_and_missing_file() {
-        let dir =
-            std::env::temp_dir().join(format!("updater-manifest-test-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("roundtrip");
         let path = dir.join("manifest.toml");
         assert_eq!(Manifest::load(&path).unwrap(), Manifest::default());
 
@@ -243,7 +283,19 @@ mod tests {
         assert!(text.contains("[[file]]"));
         assert!(!text.contains("last_modified = \"\""));
         assert_eq!(Manifest::load(&path).unwrap(), m);
-        fs::remove_dir_all(&dir).unwrap();
+        assert!(!Manifest::tmp_path(&path).exists());
+    }
+
+    #[test]
+    fn tmp_path_appends_to_the_full_name() {
+        assert_eq!(
+            Manifest::tmp_path(Path::new("d/manifest.toml")),
+            Path::new("d/manifest.toml.tmp")
+        );
+        assert_ne!(
+            Manifest::tmp_path(Path::new("a.json")),
+            Manifest::tmp_path(Path::new("a.toml"))
+        );
     }
 
     const ONE: &str = r#"
@@ -286,5 +338,37 @@ used_for = ["x"]
             let err = Sources::parse(&bad).unwrap_err();
             assert!(matches!(err, Error::Sources(_)), "{bad}: {err}");
         }
+    }
+
+    #[test]
+    fn parse_rejects_every_bad_file_name() {
+        for file in [
+            "",
+            ".",
+            "..",
+            "a/b.gz",
+            "a\\b.gz",
+            "C:a.gz",
+            "manifest.toml",
+            "Manifest.TOML",
+            "manifest.toml.tmp",
+            "a.gz.part",
+            "A.GZ.PART",
+            "a.tmp",
+        ] {
+            // Escape for the TOML basic string.
+            let text = ONE.replace("a.gz", &file.replace('\\', "\\\\"));
+            let err = Sources::parse(&text).unwrap_err();
+            assert!(matches!(err, Error::Sources(_)), "{file:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn parse_rejects_duplicates_differing_only_in_case() {
+        let second = ONE
+            .replace("id = \"a\"", "id = \"b\"")
+            .replace("a.gz", "A.GZ");
+        let err = Sources::parse(&format!("{ONE}{second}")).unwrap_err();
+        assert!(matches!(err, Error::Sources(_)), "{err}");
     }
 }

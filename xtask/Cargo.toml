@@ -14,11 +14,12 @@ sha2 = { workspace = true }
 fixtures = { workspace = true }
 dict-core = { workspace = true }
 updater = { workspace = true }
+importer = { workspace = true }
+flate2 = { workspace = true }
 
 [dev-dependencies]
 # Builds the tiny dictionary the bench tests run against.
 rusqlite = { workspace = true }
-flate2 = { workspace = true }
 
 [lints]
 workspace = true

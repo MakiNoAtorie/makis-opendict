@@ -126,9 +126,22 @@ impl UserData {
 }
 
 /// The entry a stored key opens now: the first of [`Dict::find_entries`] (lowest `etym_no`).
-/// `None` if the word is gone (a rebuilt `dict.db`) or the lookup failed.
-pub fn resolve(dict: &Dict, key: &WordKey) -> Option<EntryId> {
-    dict.find_entries(key).ok()?.first().map(|e| e.id)
+/// `Ok(None)` if the word is gone (a rebuilt `dict.db`); `Err` if the lookup failed (which
+/// says nothing about the word: callers must not remember it as gone).
+pub fn resolve(dict: &Dict, key: &WordKey) -> Result<Option<EntryId>, dict_core::Error> {
+    resolve_etym(dict, key, None)
+}
+
+/// Like [`resolve`], but prefers the entry with etymology `etym_no` (the reselect after a DB
+/// update keeps etymology 2 on screen); falls back to the first entry of the key.
+pub fn resolve_etym(
+    dict: &Dict,
+    key: &WordKey,
+    etym_no: Option<u32>,
+) -> Result<Option<EntryId>, dict_core::Error> {
+    let entries = dict.find_entries(key)?;
+    let same = etym_no.and_then(|n| entries.iter().find(|e| e.etym_no == n));
+    Ok(same.or(entries.first()).map(|e| e.id))
 }
 
 #[cfg(test)]
@@ -221,6 +234,30 @@ mod tests {
         u.clear_history();
         assert!(u.history().is_empty());
         assert!(u.notice.is_none());
+    }
+
+    /// Two etymologies of one (word, pos): `resolve` opens the first, `resolve_etym` the
+    /// asked-for one, and falls back to the first for an etymology that is gone.
+    #[test]
+    fn resolve_prefers_the_matching_etymology() {
+        use fixtures::kaikki::{entry, sense, to_line};
+        let mut lines = fixtures::kaikki::fixture_lines(None);
+        for (n, gloss) in [(1, "fox"), (2, "sly person")] {
+            lines.push(to_line(
+                &entry("es", "zorrete", "noun")
+                    .etymology(n)
+                    .sense(sense([gloss]))
+                    .build(),
+            ));
+        }
+        let (_d, dict) = crate::test_db::dict_from("user-resolve-etym", lines);
+        let k = key("zorrete");
+        let etym = |id: Option<EntryId>| dict.entry(id.unwrap()).unwrap().summary.etym_no;
+        assert_eq!(etym(resolve(&dict, &k).unwrap()), 1);
+        assert_eq!(etym(resolve_etym(&dict, &k, Some(2)).unwrap()), 2);
+        assert_eq!(etym(resolve_etym(&dict, &k, Some(1)).unwrap()), 1);
+        assert_eq!(etym(resolve_etym(&dict, &k, Some(7)).unwrap()), 1);
+        assert_eq!(resolve_etym(&dict, &key("nope"), Some(2)).unwrap(), None);
     }
 
     #[test]

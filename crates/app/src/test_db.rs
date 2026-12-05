@@ -28,15 +28,18 @@ impl Drop for TempDir {
 /// named after `name` (unique per test).
 pub fn dict_from(name: &str, kaikki_lines: Vec<String>) -> (TempDir, Dict) {
     let dir = TempDir::new(name);
-    fixtures::kaikki::write_jsonl_gz(kaikki_lines, &dir.0.join("kaikki-es-en.jsonl.gz")).unwrap();
+    // File names come from the embedded `data/sources.toml`, not hardcoded copies.
+    let file = |id| dir.0.join(importer::sources::source(id).file);
+    fixtures::kaikki::write_jsonl_gz(kaikki_lines, &file(importer::sources::KAIKKI_ID)).unwrap();
     fixtures::wordnet::write_xml_gz(
         &fixtures::wordnet::oewn_corpus(),
-        &dir.0.join("english-wordnet-2025.xml.gz"),
+        &file(importer::sources::OEWN_ID),
     )
     .unwrap();
     let o = importer::ImportOptions {
         data_dir: dir.0.clone(),
         out: dir.0.join("dict.db"),
+        built_at: None,
     };
     importer::import(&o, &mut |_| {}, &AtomicBool::new(false)).unwrap();
     let d = Dict::open(&o.out).unwrap();

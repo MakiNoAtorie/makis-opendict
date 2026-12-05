@@ -14,7 +14,8 @@
 //! A smoke check of the real URLs that downloads only a little: `--cancel-after-mb <n>` sets
 //! the cancel flag once a source has delivered `n` MB, and `--only <source id>` keeps just
 //! that source (the run then ends cancelled, or fails at the import, and must leave nothing
-//! behind; the harness says whether it did):
+//! behind; the harness says whether it did). Any other error, an unknown `--only` id, or a
+//! leftover file (staging DB, its `.tmp`, the work dir) makes the harness exit non-zero:
 //!
 //! ```text
 //! update_rss --real /tmp/scratch --cancel-after-mb 50
@@ -33,7 +34,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Instant;
 
-use updater::{Sources, Stage, UpdateOptions, build_update};
+use updater::{Error, Sources, Stage, UpdateOptions, build_update};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
@@ -57,6 +58,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut sources = Sources::embedded();
     if let Some(id) = &only {
         sources.sources.retain(|s| &s.id == id);
+        if sources.sources.is_empty() {
+            let known: Vec<_> = Sources::embedded()
+                .sources
+                .into_iter()
+                .map(|s| s.id)
+                .collect();
+            return Err(format!("unknown source id {id:?} (known: {known:?})").into());
+        }
     }
     if first != "--real" {
         let base = serve(PathBuf::from(first))?;
@@ -125,10 +134,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         &cancel,
     );
-    let leftovers: Vec<_> = [opts.staging.clone(), opts.work_dir.clone()]
-        .into_iter()
-        .filter(|p| p.exists())
-        .collect();
+    let leftovers: Vec<_> = [
+        opts.staging.clone(),
+        importer::tmp_path(&opts.staging),
+        opts.work_dir.clone(),
+    ]
+    .into_iter()
+    .filter(|p| p.exists())
+    .collect();
     eprintln!(
         "[{:>7.1}s] leftovers: {leftovers:?}",
         started.elapsed().as_secs_f64()
@@ -137,10 +150,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(o) => o,
         Err(e) => {
             eprintln!("build_update ended with: {e}");
-            return if leftovers.is_empty() {
+            if !leftovers.is_empty() {
+                return Err("files left behind".into());
+            }
+            // Only the endings the smoke checks ask for count as success: a requested cancel,
+            // and an import that fails because `--only` left out a source.
+            let expected = match &e {
+                Error::Cancelled => cancel.load(Ordering::Relaxed),
+                Error::Import(_) | Error::Incomplete(_) => only.is_some(),
+                _ => false,
+            };
+            return if expected {
                 Ok(())
             } else {
-                Err("files left behind".into())
+                Err(format!("unexpected error: {e}").into())
             };
         }
     };

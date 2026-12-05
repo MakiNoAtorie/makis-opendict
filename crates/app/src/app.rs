@@ -177,6 +177,27 @@ fn swap_db(old: Db, staging: &Path, live: &Path) -> (Db, Swap) {
     }
 }
 
+/// The History or Favorites list (`tab`), loaded from `user.db` into `slot` if it is not
+/// loaded (it is dropped whenever `user.db` changes).
+fn list_items<'a>(
+    slot: &'a mut Option<Vec<ListItem>>,
+    user: &mut UserData,
+    tab: Tab,
+) -> &'a mut Vec<ListItem> {
+    slot.get_or_insert_with(|| match tab {
+        Tab::Favorites => user
+            .favorites()
+            .into_iter()
+            .map(ListItem::from_favorite)
+            .collect(),
+        Tab::History | Tab::Results => user
+            .history()
+            .into_iter()
+            .map(ListItem::from_history)
+            .collect(),
+    })
+}
+
 /// The search box's id (focus checks for the Alt+←/→ shortcuts).
 fn search_id() -> Id {
     Id::unique("search")
@@ -419,6 +440,8 @@ impl App {
             },
             prefs::Action::HotkeyDefault => self.set_hotkey(ctx, &default_hotkey()),
             prefs::Action::UpdateDatabase => {
+                // Hotkey recording would go on behind the modal dialog and take its keys.
+                self.hotkey_editor.capturing = false;
                 self.update.request();
             }
         }
@@ -449,8 +472,11 @@ impl App {
             self.ppp = ppp;
             fonts::apply_sizes(ctx, self.sizes());
         }
+        // The hotkey always brings the window up, but the search box is not focused behind
+        // the modal update confirmation (typing there would change the query unseen).
         if let Some(h) = &mut self.hotkey
             && h.poll(ctx)
+            && !self.update.confirming()
         {
             self.focus_search(ctx);
         }
@@ -563,9 +589,17 @@ impl App {
             direction: s.direction,
         };
         if self.nav.visit(visit) {
+            // A clicked word is recorded with an empty query: reopened, the entry's own word
+            // is looked up in its language's direction. A reverse hit (a Spanish entry found
+            // through its English gloss, EN→ES) is not found that way, so it keeps the clicked
+            // word, which finds it again in the direction it is recorded with.
+            let reverse = self
+                .search
+                .selected_row()
+                .is_some_and(|r| r.reverse && r.id == s.id);
             let query = match origin {
-                Origin::Click => "",
-                Origin::Search | Origin::List => self.search.query.trim(),
+                Origin::Click if !reverse => "",
+                Origin::Click | Origin::Search | Origin::List => self.search.query.trim(),
             };
             self.user.push_history(query, s.direction, &key);
             self.history = None;
@@ -673,12 +707,12 @@ impl App {
                     }
                 }
                 Tab::History => {
-                    let n = self.history.as_ref().map_or(0, Vec::len);
-                    self.history_sel.step(n, k.move_by);
+                    let items = list_items(&mut self.history, &mut self.user, Tab::History);
+                    self.history_sel.step(items, k.move_by);
                 }
                 Tab::Favorites => {
-                    let n = self.favorites.as_ref().map_or(0, Vec::len);
-                    self.favorites_sel.step(n, k.move_by);
+                    let items = list_items(&mut self.favorites, &mut self.user, Tab::Favorites);
+                    self.favorites_sel.step(items, k.move_by);
                 }
             }
         }
@@ -694,12 +728,12 @@ impl App {
     fn open_selected_item(&mut self) {
         let Db::Ready(dict) = &self.db else { return };
         let (items, sel) = match self.tab {
-            Tab::History => (&mut self.history, self.history_sel.selected),
-            Tab::Favorites => (&mut self.favorites, self.favorites_sel.selected),
+            Tab::History => (&mut self.history, &self.history_sel),
+            Tab::Favorites => (&mut self.favorites, &self.favorites_sel),
             Tab::Results => return,
         };
-        let Some(items) = items else { return };
-        let Some(i) = sel.filter(|&i| i < items.len()) else {
+        let items = list_items(items, &mut self.user, self.tab);
+        let Some(i) = sel.index(items) else {
             return;
         };
         let Some(id) = items[i].target(dict) else {
@@ -838,13 +872,7 @@ impl App {
                 ui.weak("Favorites are off (see the status line).");
             }
             Tab::History => {
-                let user = &mut self.user;
-                let items = self.history.get_or_insert_with(|| {
-                    user.history()
-                        .into_iter()
-                        .map(ListItem::from_history)
-                        .collect()
-                });
+                let items = list_items(&mut self.history, &mut self.user, Tab::History);
                 ui.horizontal(|ui| {
                     if self.confirm_clear {
                         ui.label("Clear all history?");
@@ -874,13 +902,7 @@ impl App {
                 }
             }
             Tab::Favorites => {
-                let user = &mut self.user;
-                let items = self.favorites.get_or_insert_with(|| {
-                    user.favorites()
-                        .into_iter()
-                        .map(ListItem::from_favorite)
-                        .collect()
-                });
+                let items = list_items(&mut self.favorites, &mut self.user, Tab::Favorites);
                 if let Some(i) = lists::show(
                     ui,
                     "Favorites",
@@ -997,6 +1019,13 @@ impl App {
     /// and "next to the .app", so a DB found there before the update is shadowed by the new
     /// one from now on.
     fn finish_update(&mut self, outcome: &updater::UpdateOutcome) {
+        // Bench mode shows canned states only: its "Retry swap" must never rename anything
+        // over the user's real `<data dir>/dict.db`.
+        if self.bench.is_some() {
+            self.update
+                .swapped(SwapResult::SwapFailed("off in bench mode".into()));
+            return;
+        }
         let Some(dir) = dict_core::data_dir() else {
             self.update.swapped(SwapResult::SwapFailed(
                 "there is no data directory to put the dictionary in".into(),
@@ -1004,7 +1033,10 @@ impl App {
             return;
         };
         let live = dir.join(DB_FILE_NAME);
-        let shown_key = self.entry.as_ref().map(|s| WordKey::of(&s.entry.summary));
+        let shown = self
+            .entry
+            .as_ref()
+            .map(|s| (WordKey::of(&s.entry.summary), s.entry.summary.etym_no));
         // Nothing else holds a connection: the search, the entry on screen, the lists and the
         // About data keep only plain data (and entry ids), and take `&Dict` when they need it.
         let placeholder = Db::Missing(MissingDb {
@@ -1028,15 +1060,16 @@ impl App {
         let replaced = !matches!(result, SwapResult::SwapFailed(_));
         self.update.swapped(result);
         if replaced {
-            self.after_new_db(shown_key);
+            self.after_new_db(shown);
         }
     }
 
     /// After the DB changed: entry ids changed, so everything holding them is rebuilt. The
     /// back/forward stack is cleared (its visits hold ids; history and favorites are keyed
     /// by `WordKey` and survive). The query is run again, and the entry that was on screen
-    /// is selected again if the new DB still has it.
-    fn after_new_db(&mut self, shown_key: Option<WordKey>) {
+    /// (`shown`: its key and etymology number) is selected again if the new DB still has it:
+    /// the same etymology if it is there, else the key's first one.
+    fn after_new_db(&mut self, shown: Option<(WordKey, u32)>) {
         self.entry = None;
         self.entry_error = None;
         self.debounce.cancel();
@@ -1052,7 +1085,9 @@ impl App {
         self.search = search;
         let Db::Ready(dict) = &self.db else { return };
         self.search.refresh(dict);
-        if let Some(id) = shown_key.and_then(|k| user::resolve(dict, &k)) {
+        if let Some(id) =
+            shown.and_then(|(k, etym)| user::resolve_etym(dict, &k, Some(etym)).ok().flatten())
+        {
             self.search.select_id(id);
         }
         self.load_selected();
@@ -1219,6 +1254,7 @@ impl App {
             LeftAction::ClearHistory => {
                 self.user.clear_history();
                 self.history = None;
+                self.history_sel = ListSel::default();
                 self.confirm_clear = false;
             }
         }
@@ -1347,21 +1383,24 @@ mod tests {
             panic!("opened a DB")
         };
         assert_eq!(m.tried.len(), 1);
-        assert_eq!(m.tried[0].0, "--db flag");
-        assert!(!m.tried[0].2);
+        assert_eq!(m.tried[0].source, "--db flag");
+        assert!(!m.tried[0].exists);
         assert_eq!(m.error, None);
 
         // A directory is not a candidate file: missing, as above.
         let Db::Missing(m) = open_db(Some(&dir)) else {
             panic!("opened a directory")
         };
-        assert_eq!((m.tried.len(), m.tried[0].2, m.error), (1, false, None));
+        assert_eq!(
+            (m.tried.len(), m.tried[0].exists, m.error),
+            (1, false, None)
+        );
 
         // A file that is not a dictionary: found, with the reason.
         let Db::Missing(m) = open_db(Some(&not_dict)) else {
             panic!("opened a non-SQLite file")
         };
-        assert!(m.tried[0].2);
+        assert!(m.tried[0].exists);
         assert!(m.error.is_some(), "{m:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1451,5 +1490,198 @@ mod tests {
         let (db, swap) = swap_db(Db::Missing(m.clone()), &live_dir.0.join("nope"), &live);
         assert!(matches!(swap, Swap::RenameFailed(_)));
         assert!(matches!(db, Db::Missing(got) if got == m));
+    }
+
+    /// An app on the DB in `dir`, in bench mode: in-memory `user.db`, no global hotkey, no
+    /// eframe storage.
+    fn bench_app(dir: &crate::test_db::TempDir) -> App {
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let app = App::new(
+            &cc,
+            Some(&dir.0.join(DB_FILE_NAME)),
+            Some(Bench::default()),
+            None,
+            false,
+        );
+        assert!(matches!(app.db, Db::Ready(_)));
+        app
+    }
+
+    fn dict(app: &App) -> &Dict {
+        let Db::Ready(d) = &app.db else {
+            panic!("no DB")
+        };
+        d
+    }
+
+    fn shown_word(app: &App) -> String {
+        app.entry
+            .as_ref()
+            .expect("an entry")
+            .entry
+            .summary
+            .word
+            .clone()
+    }
+
+    /// The History/Favorites selection stays on its item when the list reloads: opening the
+    /// selected history item pushes a new row at the top, and removing a favorite above the
+    /// selected one shifts the rows.
+    #[test]
+    fn list_selection_survives_reloads() {
+        let (dir, d) = crate::test_db::fixture_dict("app-list-sel");
+        drop(d);
+        let mut app = bench_app(&dir);
+        let (_, casa) = lookup_first(dict(&app), "casa", Direction::EsEn);
+        let (_, perro) = lookup_first(dict(&app), "perro", Direction::EsEn);
+        let (_, dog) = lookup_first(dict(&app), "dog", Direction::EnEs);
+        app.user.push_history("dog", Direction::EnEs, &dog);
+        app.user.push_history("perro", Direction::EsEn, &perro);
+        app.user.push_history("casa", Direction::EsEn, &casa);
+
+        // History [casa, perro, dog]: select perro, open it.
+        app.tab = Tab::History;
+        let items = list_items(&mut app.history, &mut app.user, Tab::History);
+        app.history_sel.select(items, Some(1));
+        app.open_selected_item();
+        assert_eq!(shown_word(&app), "perro");
+        assert!(app.history.is_none(), "a new row: the list is reloaded");
+        let items = list_items(&mut app.history, &mut app.user, Tab::History);
+        let words: Vec<&str> = items.iter().map(|i| i.key.word.as_str()).collect();
+        assert_eq!(words, ["perro", "casa", "perro", "dog"]);
+        let i = app.history_sel.index(items).expect("still selected");
+        assert_eq!(items[i].key, perro, "not the row that moved into its place");
+        // Enter again opens perro again, not casa.
+        app.open_selected_item();
+        assert_eq!(shown_word(&app), "perro");
+
+        // Favorites: select the last one, then remove the first one from its entry.
+        for k in [&casa, &perro, &dog] {
+            app.user.set_favorite(k, true);
+        }
+        app.tab = Tab::Favorites;
+        let items = list_items(&mut app.favorites, &mut app.user, Tab::Favorites);
+        let last = items.last().expect("favorites").key.clone();
+        let first = items[0].key.clone();
+        app.favorites_sel.step(items, -1);
+        let first_id = user::resolve(dict(&app), &first).unwrap().unwrap();
+        app.show_entry(first_id, &[]);
+        app.toggle_favorite();
+        assert!(app.favorites.is_none());
+        let items = list_items(&mut app.favorites, &mut app.user, Tab::Favorites);
+        assert_eq!(items.len(), 2);
+        let i = app.favorites_sel.index(items).expect("still selected");
+        assert_eq!(items[i].key, last);
+    }
+
+    /// After a DB update the entry on screen is selected again with its own etymology, not
+    /// the first etymology of its (word, pos).
+    #[test]
+    fn the_reselect_after_an_update_keeps_the_etymology() {
+        use fixtures::kaikki::{entry, sense, to_line};
+        let mut lines = fixtures::kaikki::fixture_lines(None);
+        for (n, gloss) in [(1, "fox"), (2, "sly person")] {
+            lines.push(to_line(
+                &entry("es", "zorrete", "noun")
+                    .etymology(n)
+                    .sense(sense([gloss]))
+                    .build(),
+            ));
+        }
+        let (dir, d) = crate::test_db::dict_from("app-reselect-etym", lines);
+        drop(d);
+        let mut app = bench_app(&dir);
+        app.search.query = "zorrete".into();
+        app.refresh(0.0);
+        let key = WordKey::of(&app.entry.as_ref().unwrap().entry.summary);
+        let second = user::resolve_etym(dict(&app), &key, Some(2))
+            .unwrap()
+            .unwrap();
+        assert!(app.search.select_id(second));
+        app.load_selected();
+        assert_eq!(app.entry.as_ref().unwrap().entry.summary.etym_no, 2);
+
+        // The same DB stands in for the new one: only the reselect is tested here.
+        app.after_new_db(Some((key, 2)));
+        let s = app.entry.as_ref().expect("reselected");
+        assert_eq!((s.id, s.entry.summary.etym_no), (second, 2));
+        assert_eq!(app.search.selected_row().map(|r| r.id), Some(second));
+    }
+
+    /// Bench mode's canned "swap failed" strip: "Retry swap" never swaps anything in.
+    #[test]
+    fn bench_mode_never_swaps() {
+        let (dir, d) = crate::test_db::fixture_dict("app-bench-swap");
+        drop(d);
+        let mut app = bench_app(&dir);
+        let path = dict(&app).path().to_owned();
+        app.update = Update::bench(BenchUpdate::SwapFailed);
+        assert!(app.update.retry_swap());
+        let outcome = app.update.pending_swap().expect("swapping");
+        app.finish_update(&outcome);
+        let update::State::SwapFailed { error, .. } = &app.update.state else {
+            panic!("{}", app.update.state.name())
+        };
+        assert!(error.contains("bench"), "{error}");
+        assert_eq!(dict(&app).path(), path, "the DB in use is unchanged");
+    }
+
+    /// "Update database…" ends hotkey recording, which would otherwise go on behind the
+    /// confirmation dialog.
+    #[test]
+    fn update_request_ends_hotkey_recording() {
+        let (dir, d) = crate::test_db::fixture_dict("app-update-capture");
+        drop(d);
+        let mut app = bench_app(&dir);
+        app.screen = Screen::Settings;
+        app.hotkey_editor.capturing = true;
+        let ctx = egui::Context::default();
+        app.apply(&ctx, prefs::Action::UpdateDatabase);
+        assert!(app.update.confirming());
+        assert!(!app.hotkey_editor.capturing);
+    }
+
+    /// A clicked English word that only has a reverse hit (a Spanish entry found through its
+    /// gloss) opens that entry; its history row reopens it in the results again.
+    #[test]
+    fn a_clicked_reverse_hit_reopens_from_history() {
+        use fixtures::kaikki::{entry, sense, to_line};
+        let mut lines = fixtures::kaikki::fixture_lines(None);
+        lines.push(to_line(
+            &entry("es", "zzlebrel", "noun")
+                .sense(sense(["wolfhoundish"]))
+                .build(),
+        ));
+        let (dir, d) = crate::test_db::dict_from("app-reverse-history", lines);
+        drop(d);
+        let mut app = bench_app(&dir);
+        app.follow(Link {
+            target: "wolfhoundish".into(),
+            lang: dict_core::Lang::En,
+        });
+        let row = app.search.selected_row().expect("a hit").clone();
+        assert!(row.reverse, "only a reverse hit");
+        assert_eq!(shown_word(&app), "zzlebrel");
+
+        let items = list_items(&mut app.history, &mut app.user, Tab::History);
+        let item = items[0].clone();
+        assert_eq!(item.reopen_query(), "wolfhoundish");
+        assert_eq!(item.direction, Some(Direction::EnEs));
+
+        // Elsewhere, then the history item again: found in the results, and shown.
+        app.follow(Link {
+            target: "perro".into(),
+            lang: dict_core::Lang::Es,
+        });
+        assert_eq!(shown_word(&app), "perro");
+        let id = user::resolve(dict(&app), &item.key).unwrap().unwrap();
+        app.open_item(&item, id);
+        assert_eq!(shown_word(&app), "zzlebrel");
+        assert_eq!(app.search.selected_row().map(|r| r.id), Some(row.id));
+
+        // A clicked word with a primary hit is still recorded with an empty query.
+        let items = list_items(&mut app.history, &mut app.user, Tab::History);
+        let perro = items.iter().find(|i| i.key.word == "perro").unwrap();
+        assert_eq!(perro.query, "");
     }
 }

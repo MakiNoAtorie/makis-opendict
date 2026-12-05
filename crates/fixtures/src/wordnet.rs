@@ -347,8 +347,20 @@ impl LexiconBuilder {
                 e.lemma
             );
         }
+        let mut seen_synsets: Vec<&str> = Vec::new();
         for s in &self.synsets {
-            for m in &s.members {
+            assert!(
+                !seen_synsets.contains(&s.id.as_str()),
+                "duplicate synset id {}",
+                s.id
+            );
+            seen_synsets.push(&s.id);
+            for (i, m) in s.members.iter().enumerate() {
+                assert!(
+                    !s.members[..i].contains(m),
+                    "duplicate member {m} in synset {}",
+                    s.id
+                );
                 let pos = entry_pos(s.pos);
                 let slot = slots
                     .entry((m.to_lowercase(), pos, m.clone()))
@@ -359,6 +371,25 @@ impl LexiconBuilder {
                         synsets: Vec::new(),
                     });
                 slot.synsets.push(s);
+            }
+        }
+
+        // Per-sense settings must point at a synset the entry has a sense in.
+        for slot in slots.values() {
+            let Some(cfg) = slot.config else { continue };
+            let has_sense = |synset: &str| slot.synsets.iter().any(|s| s.id == synset);
+            let settings = cfg
+                .sense_relations
+                .iter()
+                .map(|r| ("sense_relation", r.synset.as_str()))
+                .chain(cfg.subcats.keys().map(|k| ("subcat", k.as_str())))
+                .chain(cfg.keys.keys().map(|k| ("sense_key", k.as_str())));
+            for (what, synset) in settings {
+                assert!(
+                    has_sense(synset),
+                    "{what} on {} in {synset}: the entry has no sense in that synset",
+                    slot.lemma
+                );
             }
         }
 
@@ -1192,6 +1223,58 @@ mod tests {
                 "zzz",
                 &synset_id(1, 'n'),
             ))
+            .build();
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate synset id")]
+    fn duplicate_synset_id_panics() {
+        lexicon()
+            .synset(synset(1, 'n').member("a"))
+            .synset(synset(1, 'n').member("b"))
+            .build();
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate member")]
+    fn duplicate_member_panics() {
+        lexicon()
+            .synset(synset(1, 'n').member("a").member("a"))
+            .build();
+    }
+
+    #[test]
+    #[should_panic(expected = "no sense in that synset")]
+    fn sense_relation_in_a_foreign_synset_panics() {
+        lexicon()
+            .synset(synset(1, 'n').member("a"))
+            .synset(synset(2, 'n').member("b"))
+            .entry(lex_entry("a", 'n').sense_relation(
+                &synset_id(2, 'n'),
+                "antonym",
+                "b",
+                &synset_id(2, 'n'),
+            ))
+            .build();
+    }
+
+    #[test]
+    #[should_panic(expected = "no sense in that synset")]
+    fn subcat_in_a_foreign_synset_panics() {
+        lexicon()
+            .synset(synset(1, 'v').member("a"))
+            .synset(synset(2, 'v').member("b"))
+            .entry(lex_entry("a", 'v').subcat(&synset_id(2, 'v'), "vtai"))
+            .build();
+    }
+
+    #[test]
+    #[should_panic(expected = "no sense in that synset")]
+    fn sense_key_in_a_foreign_synset_panics() {
+        lexicon()
+            .synset(synset(1, 'n').member("a"))
+            .synset(synset(2, 'n').member("b"))
+            .entry(lex_entry("a", 'n').sense_key(&synset_id(2, 'n'), "9.99"))
             .build();
     }
 

@@ -47,8 +47,8 @@ fn en_form_sense(description: &str, lemma: &str, tags: [&str; 1]) -> SenseBuilde
 ///
 /// Quirks: a translation with no `sense` (`house`: `hogar`), a translation with no `word` but a
 /// `note` and `alt` (`sing`), translation `tags`, `note` and `roman`, a sense-level
-/// `translations` array (`house`), synonyms with `source`, `sense`, `tags`, `topics` and
-/// `extra`, and unknown fields at entry, sense, translation and synonym level on `dog`
+/// `translations` array (`house`), synonyms with `source`, `sense`, `tags` and `topics`
+/// (none has the free-text `extra`: the importer's `RawRelated` does not read it), and unknown fields at entry, sense, translation and synonym level on `dog`
 /// (`x_unknown_*`).
 pub fn english_corpus() -> Vec<Value> {
     let mut v: Vec<EntryBuilder> = Vec::new();

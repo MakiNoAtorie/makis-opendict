@@ -31,6 +31,39 @@ pub fn fold(s: &str) -> String {
     if dirty { fold(&out) } else { out }
 }
 
+/// The spelling of an English term as the EN→ES reverse index keeps it: trimmed, trailing
+/// `.`, `:`, `!`, `?` removed, inner whitespace collapsed, then a leading `to` (verbs) and
+/// one leading article (`a`, `an`, `the`) stripped, case ignored. A prefix that is the
+/// only word stays (`to`, `a`). Case and diacritics are kept: `"To  Work."` → `"Work"`.
+///
+/// The importer stores [`reverse_key`] of each gloss term and the query side looks up
+/// [`reverse_key`] of the query, so both go through this one function.
+pub fn reverse_term(s: &str) -> String {
+    let words: Vec<&str> = s
+        .trim()
+        .trim_end_matches(['.', ':', '!', '?'])
+        .split_whitespace()
+        .collect();
+    let mut words = words.as_slice();
+    if words.len() > 1 && words[0].eq_ignore_ascii_case("to") {
+        words = &words[1..];
+    }
+    if words.len() > 1
+        && ["a", "an", "the"]
+            .iter()
+            .any(|a| words[0].eq_ignore_ascii_case(a))
+    {
+        words = &words[1..];
+    }
+    words.join(" ")
+}
+
+/// The key of the EN→ES reverse index (`translations.term_fold` for `source='gloss'`):
+/// `fold(reverse_term(s))`, so `"to sing"`, `"Sing"` and `"the sing."` all give `"sing"`.
+pub fn reverse_key(s: &str) -> String {
+    fold(&reverse_term(s))
+}
+
 /// True if `c` is unchanged by NFD.
 fn is_nfd_stable(c: char) -> bool {
     let mut it = std::iter::once(c).nfd();
@@ -62,6 +95,25 @@ mod tests {
         assert_eq!(fold(""), "");
         assert_eq!(fold("Hello, World 123!"), "hello, world 123!");
         assert_eq!(fold("already lower"), "already lower");
+    }
+
+    #[test]
+    fn reverse_term_and_key() {
+        assert_eq!(reverse_term("to sing"), "sing");
+        assert_eq!(reverse_term("To Work."), "Work");
+        assert_eq!(reverse_term("The sun"), "sun");
+        assert_eq!(reverse_term("AN apple"), "apple");
+        assert_eq!(reverse_term("to the  moon!"), "moon");
+        assert_eq!(reverse_term("  big   dog  "), "big dog");
+        // A prefix alone is a word; only one `to` and one article are stripped.
+        assert_eq!(reverse_term("to"), "to");
+        assert_eq!(reverse_term("The"), "The");
+        assert_eq!(reverse_term("to to"), "to");
+        assert_eq!(reverse_term("a a b"), "a b");
+        assert_eq!(reverse_term("toe"), "toe");
+        assert_eq!(reverse_term(""), "");
+        assert_eq!(reverse_key("To Sing"), "sing");
+        assert_eq!(reverse_key("the Café."), "cafe");
     }
 
     #[test]
@@ -107,6 +159,14 @@ mod tests {
         #[test]
         fn no_combining_marks_arbitrary(s in "\\PC*") {
             prop_assert!(!fold(&s).chars().any(is_combining_mark));
+        }
+
+        #[test]
+        fn reverse_key_folds_reverse_term(s in "[ a-zA-Z.!]{0,30}") {
+            let t = reverse_term(&s);
+            prop_assert_eq!(t.trim(), t.as_str());
+            prop_assert!(!t.contains("  "));
+            prop_assert_eq!(reverse_key(&s), fold(&t));
         }
 
         #[test]

@@ -324,7 +324,7 @@ impl Update {
         self.state = match finished {
             Ok(Ok(outcome)) if cancelling => {
                 // Cancel came after the build finished: honour it, and drop the new DB.
-                let _ = std::fs::remove_file(&outcome.staging);
+                updater::discard(&outcome);
                 State::Cancelled
             }
             Ok(Ok(outcome)) => State::Swapping(outcome),
@@ -375,11 +375,13 @@ impl Update {
         }
     }
 
-    /// The strip's "×": a finished update's message goes away.
+    /// The strip's "×": a finished update's message goes away. `SwapFailed` has no "×": it
+    /// holds the only way to the finished new DB ("Retry swap"), which dismissing would
+    /// orphan on disk.
     pub fn dismiss(&mut self) {
         if matches!(
             self.state,
-            State::Done { .. } | State::Failed(_) | State::Cancelled | State::SwapFailed { .. }
+            State::Done { .. } | State::Failed(_) | State::Cancelled
         ) {
             self.state = State::Idle;
         }
@@ -772,8 +774,8 @@ pub fn strip(ui: &mut Ui, update: &Update, now: Instant) -> Option<StripAction> 
                 });
             }
             State::SwapFailed { error, .. } => {
+                // No "×" here (see `Update::dismiss`): "Retry swap" must stay reachable.
                 ui.horizontal_wrapped(|ui| {
-                    dismiss(ui, &mut action);
                     if ui.button("Retry swap").clicked() {
                         action = Some(StripAction::RetrySwap);
                     }
@@ -1050,10 +1052,16 @@ mod tests {
             PathBuf::from("/tmp/dict.db.new")
         );
 
-        // A failed swap keeps the outcome for "Retry swap".
+        // A failed swap keeps the outcome for "Retry swap", and "×" cannot throw it away.
         u.swapped(SwapResult::SwapFailed("denied".into()));
         assert_eq!(u.state.name(), "swap-failed");
         assert!(!u.request(), "no new update over a kept staging file");
+        u.dismiss();
+        assert_eq!(
+            u.state.name(),
+            "swap-failed",
+            "dismiss keeps Retry reachable"
+        );
         assert!(u.retry_swap());
         assert_eq!(u.state.name(), "swapping");
         u.swapped(SwapResult::Done {

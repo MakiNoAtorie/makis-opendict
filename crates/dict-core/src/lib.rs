@@ -29,7 +29,7 @@ pub use entry::{
     TranslationGroup,
 };
 pub use error::Error;
-pub use fold::fold;
+pub use fold::{fold, reverse_key, reverse_term};
 pub use locate::{
     APP_DIR_NAME, Candidate, CandidateSource, DB_ENV_VAR, DB_FILE_NAME, DbLocation, data_dir,
     locate_db, project_dirs,
@@ -39,8 +39,8 @@ pub use schema::{
     create_dict_schema, meta_keys,
 };
 pub use search::{
-    Completion, FULLTEXT_HITS, FormMatch, Hit, LookupResult, PREFIX_HITS, REVERSE_HITS, ReverseHit,
-    Tier, fts_query,
+    Completion, FORM_HITS, FULLTEXT_HITS, FormMatch, Hit, LookupResult, PREFIX_HITS, REVERSE_HITS,
+    ReverseHit, Tier, fts_query,
 };
 pub use tags::{describe_form_of, describe_tags, merge_tag_sets};
 pub use types::{Direction, EntryId, EntrySummary, Lang};

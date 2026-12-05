@@ -65,6 +65,19 @@ impl RawTranslation {
     }
 }
 
+impl RawEntry {
+    /// The `entries.etym_no` value: 0 when `etymology_number` is missing or junk. A number the
+    /// DB can't hold (`etym_no` is read back as `u32`: negative or above `u32::MAX`) is
+    /// `Err(n)`; the caller stores 0 and counts it, so no row is written out of range.
+    pub fn etym_no(&self) -> Result<i64, i64> {
+        match self.etymology_number {
+            None => Ok(0),
+            Some(n) if u32::try_from(n).is_ok() => Ok(n),
+            Some(n) => Err(n),
+        }
+    }
+}
+
 /// A `synonyms`/`antonyms` item.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -148,6 +161,21 @@ mod tests {
         assert_eq!(p(r#"{"etymology_number":"x"}"#), None);
         assert_eq!(p(r#"{"etymology_number":[1]}"#), None);
         assert_eq!(p(r#"{}"#), None);
+    }
+
+    #[test]
+    fn etym_no_is_in_u32_range() {
+        let e = |s: &str| serde_json::from_str::<RawEntry>(s).unwrap().etym_no();
+        assert_eq!(e(r#"{}"#), Ok(0));
+        assert_eq!(e(r#"{"etymology_number":"x"}"#), Ok(0));
+        assert_eq!(e(r#"{"etymology_number":"2"}"#), Ok(2));
+        assert_eq!(e(r#"{"etymology_number":0}"#), Ok(0));
+        assert_eq!(e(r#"{"etymology_number":4294967295}"#), Ok(4_294_967_295));
+        assert_eq!(e(r#"{"etymology_number":-1}"#), Err(-1));
+        assert_eq!(e(r#"{"etymology_number":"-3"}"#), Err(-3));
+        assert_eq!(e(r#"{"etymology_number":4294967296}"#), Err(4_294_967_296));
+        // Beyond i64 it is junk (no number parsed): 0, like any other unusable value.
+        assert_eq!(e(r#"{"etymology_number":"99999999999999999999"}"#), Ok(0));
     }
 
     #[test]
