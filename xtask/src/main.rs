@@ -1,4 +1,4 @@
-//! Dev tasks: `cargo xtask ci`, `cargo xtask fetch`, `cargo xtask bench`, `cargo xtask gui-bench`, `cargo xtask smoke`, `cargo xtask bundle`.
+//! Dev tasks: `cargo xtask ci`, `cargo xtask fetch`, `cargo xtask bench`, `cargo xtask gui-bench`, `cargo xtask smoke`, `cargo xtask bundle`, `cargo xtask icon`.
 
 mod bench;
 mod bundle;
@@ -6,6 +6,7 @@ mod ci;
 mod fetch;
 mod gen_fixtures;
 mod gui_bench;
+mod icon;
 mod smoke;
 
 use std::path::{Path, PathBuf};
@@ -37,6 +38,8 @@ enum Command {
     Smoke(smoke::SmokeArgs),
     /// Build the macOS .app (universal, ad-hoc signed) and a zip under target/dist/.
     Bundle(bundle::BundleArgs),
+    /// Render the app icon: crates/app/assets/icon/AppIcon.icns and icon-1024.png.
+    Icon(icon::IconArgs),
 }
 
 /// The workspace root, derived from this crate's manifest dir (not the cwd).
@@ -59,6 +62,7 @@ fn run() -> Result<()> {
         Command::GuiBench(args) => gui_bench::run(&root, &args),
         Command::Smoke(args) => smoke::run(&root, &args),
         Command::Bundle(args) => bundle::run(&root, &args),
+        Command::Icon(args) => icon::run(&root, &args),
     }
 }
 

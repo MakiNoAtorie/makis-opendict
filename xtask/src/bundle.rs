@@ -18,6 +18,8 @@ const BUNDLE_ID: &str = "dev.makis.opendict";
 const MIN_MACOS: &str = "13.0";
 const TARGETS: [&str; 2] = ["aarch64-apple-darwin", "x86_64-apple-darwin"];
 const NOTICES_REL: &str = "crates/app/assets/THIRD-PARTY-NOTICES.txt";
+const ICON_REL: &str = "crates/app/assets/icon/AppIcon.icns";
+const ICON_NAME: &str = "AppIcon";
 const README_NAME: &str = "READ ME FIRST.txt";
 const ABOUT_CMD: &str = "cargo about generate -m crates/app/Cargo.toml -c about.toml about.hbs -o crates/app/assets/THIRD-PARTY-NOTICES.txt";
 
@@ -44,6 +46,14 @@ pub fn run(root: &Path, args: &BundleArgs) -> Result<()> {
         bail!(
             "{} is missing. Generate it with:\n  {ABOUT_CMD}",
             notices.display()
+        );
+    }
+
+    let icon = root.join(ICON_REL);
+    if !icon.is_file() {
+        bail!(
+            "{} is missing. Generate it with:\n  cargo xtask icon",
+            icon.display()
         );
     }
 
@@ -153,6 +163,10 @@ fn build(
     for name in ["LICENSE-MIT", "LICENSE-APACHE"] {
         copy_file(&root.join(name), &res_dir.join(name))?;
     }
+    copy_file(
+        &root.join(ICON_REL),
+        &res_dir.join(format!("{ICON_NAME}.icns")),
+    )?;
     copy_file(
         &root.join(NOTICES_REL),
         &res_dir.join("THIRD-PARTY-NOTICES.txt"),
@@ -291,7 +305,7 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
-/// The bundle's `Info.plist` as XML text. No icon yet, so no `CFBundleIconFile`.
+/// The bundle's `Info.plist` as XML text.
 fn info_plist(version: &str) -> String {
     let strings = [
         ("CFBundleName", APP_NAME),
@@ -300,6 +314,7 @@ fn info_plist(version: &str) -> String {
         ("CFBundleExecutable", APP_NAME),
         ("CFBundleShortVersionString", version),
         ("CFBundleVersion", version),
+        ("CFBundleIconFile", ICON_NAME),
         ("CFBundlePackageType", "APPL"),
         ("CFBundleInfoDictionaryVersion", "6.0"),
         ("LSMinimumSystemVersion", MIN_MACOS),
@@ -396,7 +411,7 @@ mod tests {
             "public.app-category.reference"
         );
         assert_eq!(value_of(&p, "NSHighResolutionCapable"), "<true/");
-        assert!(!p.contains("CFBundleIconFile"));
+        assert_eq!(value_of(&p, "CFBundleIconFile"), "AppIcon");
     }
 
     #[test]
