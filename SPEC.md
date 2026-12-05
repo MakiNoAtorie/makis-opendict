@@ -4,7 +4,13 @@
 
 ## Goal
 A small native desktop app for offline Spanish↔English lookup and English synonyms.
-It uses open data only and builds one local database. The app never touches the network.
+It uses open data only and builds one local database.
+
+**100% offline.** The app never connects to the internet on its own: no update checks, no telemetry, no background downloads. Everything it needs is bundled or in `dict.db`. The internet is used in exactly two situations:
+- during development (cargo, `xtask fetch`)
+- when the end user presses **Update database** in the app (checkpoint 7). Nothing else triggers it.
+
+Outside those two cases everything works 100% offline, for as long as needed. All network code lives in one crate, `updater`. `cargo xtask ci` enforces this: it fails if a networking crate appears in the dependency tree of `dict-core` or `dict-cli`, or of `app` once `updater` is pruned from it (`cargo tree --prune updater`).
 
 ## Platforms
 - macOS 13+ (Apple Silicon and Intel, shipped as a universal binary)
@@ -28,16 +34,18 @@ It uses open data only and builds one local database. The app never touches the 
 
 | Use | Source | File | License |
 |---|---|---|---|
-| ES→EN | kaikki.org, English-Wiktionary extract, Spanish | `kaikki.org-dictionary-Spanish.jsonl` | CC-BY-SA 4.0 + GFDL |
-| EN→ES | kaikki.org, English-Wiktionary extract, English | `kaikki.org-dictionary-English.jsonl` (multi-GB) | CC-BY-SA 4.0 + GFDL |
+| ES→EN | kaikki.org raw English-Wiktionary extract, entries with `lang_code == "es"` | `raw-wiktextract-data.jsonl.gz` (~3 GB gz, ~25 GB uncompressed), stored filtered as `kaikki-es-en.jsonl.gz` | CC-BY-SA 4.0 + GFDL |
+| EN→ES | same file, entries with `lang_code == "en"` | (same as above) | CC-BY-SA 4.0 + GFDL |
 | EN synonyms | **Open English WordNet** (latest yearly release, WN-LMF XML) **[decision]** | `english-wordnet-20XX.xml.gz` | CC-BY 4.0 |
-| EN synonyms | `synonyms` / `antonyms` fields of the English kaikki entries | (same as above) | CC-BY-SA 4.0 + GFDL |
+| EN synonyms | `synonyms` / `antonyms` fields of the English kaikki entries | (same kaikki file) | CC-BY-SA 4.0 + GFDL |
 
 Notes:
 - **Open English WordNet over Princeton WordNet 3.1:** Princeton WordNet is no longer maintained. OEWN is its maintained successor and has the same structure. Princeton's license is BSD-style, not CC-BY-SA, so the v0 note "license notes (CC-BY-SA)" was not right for WordNet either way.
 - **Share-alike:** `dict.db` is a derivative of Wiktionary, so any `dict.db` that is distributed is CC-BY-SA 4.0. The app code keeps its own license.
-- **Pinned dumps:** each dump's URL, date, and SHA-256 are recorded in `data/sources.toml`. The importer refuses a file whose checksum does not match unless it is run with `--allow-unpinned`.
-- **Download step:** `xtask fetch` downloads the pinned files into `data/raw/`. This is the only networked step. The importer itself runs offline.
+- **Why the raw dump:** kaikki's per-language files (`kaikki.org-dictionary-<Lang>.jsonl`) are deprecated and due for removal. The raw dump is the supported format. (kaikki's `es-extract` comes from *Spanish* Wiktionary, so its glosses are in Spanish and it is not usable here.)
+- **Filtered at download time:** the full dump is about 2.9 GB because it covers every language in English Wiktionary. `xtask fetch` streams it (download → gunzip → filter → gzip) and never stores the full dump. Two filters run: it keeps only entries with `lang_code` `es` or `en`, and it removes every translation that is not Spanish (in the top-level `translations` and in each sense's `translations`). Every other field is kept, so later checkpoints can still use it. The result is `data/raw/kaikki-es-en.jsonl.gz`, which is what the importer reads. Once `dict.db` is built, `data/raw/` can be deleted.
+- **Sources, no pinning:** `data/sources.toml` lists each source's URL, license and attribution. Checksums are not pinned: kaikki serves only mutable "latest" URLs, regenerated about weekly, with no dated archives.
+- **Update step:** `xtask fetch` is the only networked step, and it is run only when someone wants fresh data. It downloads into `data/raw/` and writes `data/raw/manifest.toml`. For each file the manifest records the URL, the download time, the HTTP `Last-Modified`, and the SHA-256 and size of both the upstream bytes and the stored file. For the kaikki dump it also records the number of lines read and kept. The importer runs offline and copies the manifest into `meta`, so the About screen shows exactly which data the DB was built from.
 - **Attribution inside the app:** an "About & Licenses" view with each source, its dump date, its license, and links. This metadata is read from the `meta` table, so it always matches the DB that is loaded.
 
 ## Architecture
@@ -49,13 +57,15 @@ crates/
   dict-core/   schema, migrations, text folding, query API (no UI, no network)
   importer/    CLI: raw dumps -> dict.db
   dict-cli/    CLI query tool (checkpoint 3); also the target of the benchmarks
+  updater/     the only networked crate: download + streaming filter (checkpoint 7)
   app/         egui/eframe GUI
 xtask/         fetch, bench, fixture generation, packaging
 data/
-  sources.toml pinned dump URLs + checksums
-  raw/         downloaded dumps (gitignored)
+  sources.toml source URLs, licenses, attribution
+  raw/         downloaded dumps + manifest.toml (gitignored)
 ```
 
+- `importer` is a library plus a thin CLI binary, so the app can run the same import in-process for an update (checkpoint 7).
 - `importer` reads the raw dumps by **streaming**, one JSONL line at a time and the XML as a stream. It never loads a whole file into memory, so peak RSS stays under 1 GB even on the English dump.
   - It writes to `dict.db.tmp`, then runs `ANALYZE`, FTS `optimize` and `VACUUM`, and then renames the file atomically to `dict.db`.
   - The result is deterministic: the same inputs give an identical DB. Rows are inserted in sorted order.
@@ -135,15 +145,21 @@ favorites(lang TEXT, word TEXT, pos TEXT, added_ts INTEGER, PRIMARY KEY(lang, wo
 
 ## Checkpoints (each with acceptance criteria)
 
-0. **Scaffold.** Workspace, CI (GitHub Actions, macOS and Windows: fmt, clippy `-D warnings`, test), `xtask fetch`, `sources.toml`.
-   *Done when:* CI is green on both OSes, and `xtask fetch` downloads the dumps and verifies their checksums.
-1. **Importer: ES→EN.** Stream-parse the Spanish JSONL into entries, senses, examples, forms, and gloss translations.
+0. **Scaffold.** Workspace, local CI, `xtask fetch`, `sources.toml`.
+   - Local CI is `cargo xtask ci`, run on the dev Mac. There is no GitHub Actions. It runs:
+     - `cargo fmt --check`
+     - `cargo clippy --workspace --all-targets -- -D warnings`
+     - `cargo test --workspace`
+     - a Windows cross-check: `cargo clippy --target x86_64-pc-windows-gnu`. This needs `mingw-w64` for the bundled SQLite C build. It catches Windows-only compile errors but does not run anything.
+   - Behavior on Windows is checked by hand on a Windows machine at GUI milestones.
+   *Done when:* `cargo xtask ci` passes, including the Windows cross-check, and `xtask fetch` downloads the dumps and records their SHA-256 and metadata in `data/raw/manifest.toml`.
+1. **Importer: ES→EN.** Stream-parse the Spanish (`lang_code == "es"`) entries of the raw dump into entries, senses, examples, forms, and gloss translations.
    *Done when:*
    - the row counts are within the expected range and are logged to `meta`
    - `importer --sample canción` prints the entry
    - `fui` resolves to `ir` and `ser`
    - the full import takes under 10 minutes on a dev machine
-2. **Importer: EN→ES and synonyms.** Stream the English dump: keep entries that have Spanish translations or syn/ant data, and add OEWN. Merge duplicates as specified.
+2. **Importer: EN→ES and synonyms.** Stream the English (`lang_code == "en"`) entries of the raw dump: keep entries that have Spanish translations or syn/ant data, and add OEWN. Merge duplicates as specified.
    *Done when:* `dog` → `perro` (attached to the right sense), `happy` has OEWN synonyms that are labelled by source, and the DB size is recorded.
 3. **Search core and CLI.** Folding, ranking tiers, prefix scan, FTS fallback, lemma resolution. `dict-cli query --dir es-en <q>`.
    *Done when:*
@@ -159,6 +175,11 @@ favorites(lang TEXT, word TEXT, pos TEXT, added_ts INTEGER, PRIMARY KEY(lang, wo
    - A global hotkey shows and focuses the app. The default is Ctrl+Alt+D on Windows and ⌥⌘D on macOS, and it can be changed.
    - Light and dark themes that follow the OS by default.
    - The About & Licenses screen.
+7. **In-app database update.** An "Update database" button, which is the only way the app ever goes online.
+   - The download and kaikki filter code moves from `xtask` into the `updater` crate. `xtask fetch` then calls `updater`.
+   - The button asks for confirmation and shows the download size (about 3 GB) and the expected time. The update then runs in the background with progress and can be cancelled: download → filter → import into `dict.db.tmp` in the platform data dir → atomic swap → reopen. The old DB stays in use until the swap. A failure or cancel leaves it untouched.
+   - The downloaded dump is not kept: it is filtered while streaming, and the filtered file is deleted after the import.
+   *Done when:* the update completes on macOS and Windows with the real sources, peak RSS during the update is under 1 GB, a cancel at any stage leaves the old DB working, and the offline CI check still passes (`updater` pruned).
 
 ## Performance targets (and how they are measured)
 
@@ -180,7 +201,7 @@ All targets are measured on a reference machine, which is recorded in the CSV (e
 - Fixture JSONL and WN-LMF files are produced by **generators** in `xtask` and `dict-core` test helpers, not written by hand. They cover the kaikki quirks: `form_of` entries, multiple etymologies, translations without a `sense`, missing fields, and unknown fields that must be ignored.
 - Golden tests for search ranking run against a small generated DB.
 - Property tests (`proptest`) for folding: folding is idempotent, and its output never contains combining marks.
-- A smoke test that does an import, then a query, then checks the result, running against a 1% sample of the real dumps. It is opt-in and stays out of CI, because the data is too large for CI.
+- A smoke test that does an import, then a query, then checks the result, running against a 1% sample of the real dumps. It is opt-in (`cargo xtask smoke`) and is not part of `cargo xtask ci`, because it needs the downloaded dumps.
 
 ## Packaging (v0 minimum)
 - macOS: an `.app` bundle, ad-hoc signed. Notarization is out of scope for v0.
@@ -189,7 +210,6 @@ All targets are measured on a reference machine, which is recorded in the CSV (e
 
 ## Later (not v0)
 - Tatoeba example sentences (CC-BY 2.0 FR)
-- Updating the DB from fresh dumps inside the app
 - "Did you mean" suggestions for misspellings (trigram or edit-distance)
 - Spanish synonyms view (the data is already present in the ES entries)
 - Notarization, an MSI installer, auto-update

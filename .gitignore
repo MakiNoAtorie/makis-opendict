@@ -1,0 +1,8 @@
+/target
+/data/raw/
+*.db
+*.db.tmp
+*.db-journal
+*.db-wal
+*.db-shm
+.DS_Store

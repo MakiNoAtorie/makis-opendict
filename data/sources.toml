@@ -1,0 +1,25 @@
+# Data sources for dict.db. `cargo xtask fetch` downloads every [[source]] into data/raw/
+# (filtering where `filter` is set) and records what it got (sha256, size, Last-Modified, time) in data/raw/manifest.toml.
+# URLs are not pinned to a checksum: kaikki only serves "latest" URLs, regenerated ~weekly.
+
+[[source]]
+id = "kaikki-raw"
+name = "Wiktionary (English edition), extracted by kaikki.org / wiktextract"
+url = "https://kaikki.org/dictionary/raw-wiktextract-data.jsonl.gz"
+file = "kaikki-es-en.jsonl.gz"
+# Filtered while streaming: keep lang_code es/en, keep only Spanish translations.
+filter = "kaikki-es-en"
+license = "CC-BY-SA 4.0 + GFDL"
+homepage = "https://kaikki.org/dictionary/rawdata.html"
+attribution = "Wiktionary contributors; data extracted with wiktextract by Tatu Ylonen"
+used_for = ["es-en", "en-es", "en-synonyms"]
+
+[[source]]
+id = "oewn"
+name = "Open English WordNet 2025"
+url = "https://github.com/globalwordnet/english-wordnet/releases/download/2025-edition/english-wordnet-2025.xml.gz"
+file = "english-wordnet-2025.xml.gz"
+license = "CC-BY 4.0"
+homepage = "https://en-word.net/"
+attribution = "Open English WordNet contributors (globalwordnet/english-wordnet)"
+used_for = ["en-synonyms"]

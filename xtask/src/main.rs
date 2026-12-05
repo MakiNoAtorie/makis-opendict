@@ -1,0 +1,55 @@
+//! Dev tasks: `cargo xtask ci`, `cargo xtask fetch`.
+
+mod ci;
+mod fetch;
+mod filter;
+mod manifest;
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(name = "xtask", about = "makis-opendict dev tasks")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run the local CI gate: fmt, clippy, tests and the Windows cross-check.
+    Ci,
+    /// Download the raw data dumps listed in data/sources.toml into data/raw/.
+    Fetch(fetch::FetchArgs),
+}
+
+/// The workspace root, derived from this crate's manifest dir (not the cwd).
+fn workspace_root() -> Result<PathBuf> {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    manifest_dir
+        .parent()
+        .map(Path::to_path_buf)
+        .context("xtask manifest dir has no parent")
+}
+
+fn run() -> Result<()> {
+    let cli = Cli::parse();
+    let root = workspace_root()?;
+    match cli.command {
+        Command::Ci => ci::run(&root),
+        Command::Fetch(args) => fetch::run(&root, &args),
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}

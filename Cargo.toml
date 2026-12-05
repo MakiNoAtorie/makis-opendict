@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+members = ["crates/dict-core", "crates/importer", "crates/dict-cli", "crates/app", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Versions live here (add a dep here when a crate first needs it); crates opt in with `foo = { workspace = true }`.
+[workspace.dependencies]
+dict-core = { path = "crates/dict-core" }
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+toml = "1.2.3"
+flate2 = "1.1.11"
+# No "gzip" feature: fetch hashes the raw upstream bytes, so ureq must never gunzip the body itself.
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
+sha2 = "0.11.3"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "accesskit", "persistence", "default_fonts"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

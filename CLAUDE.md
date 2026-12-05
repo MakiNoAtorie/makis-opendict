@@ -1,0 +1,69 @@
+# makis-opendict
+
+Offline Spanish↔English dictionary and English synonyms. Rust, egui/eframe, SQLite with FTS5.
+**`SPEC.md` is the source of truth.** Read it before you start any task.
+
+## Workflow
+
+### Roles
+- **Orchestrator:** the main Opus session. It plans each checkpoint, splits it into tasks, writes the briefs, merges the results, commits, and runs the retrospectives. It does not need to re-check every agent's change.
+- **Sonnet agents, effort `high`:** focused, well-scoped tasks. Examples: `xtask ci`, `xtask fetch`, fixture generators, CLI wiring, benchmark output, theme, About screen, hotkey wiring.
+- **Opus agents, effort `medium`:** complex or design-heavy tasks. Examples: importer parsing, search ranking and lemma resolution, GUI architecture.
+- **Milestone reviewer:** one Opus agent, run after each checkpoint (see below).
+- **Final review:** before release, a swarm of Sonnet agents (as many as needed) reviews the whole codebase.
+
+There is no cap on the number of agents running at once. The orchestrator uses as many as the work allows.
+
+### Rules for implementation agents
+- Work only within the scope of your brief. If something outside it is broken or unclear, report it; do not fix it.
+- Before you hand off, self-review your diff and make sure the crates you touched compile (`cargo check -p <crate>`). **Do not run the full test suite**: the milestone reviewer does that.
+- Write tests for new logic. Running the full suite is the milestone reviewer's job, not yours.
+- Your handoff lists:
+  - the files you changed
+  - what is done
+  - what is not done or uncertain
+  - any deviation from `SPEC.md`, and why
+- Do not commit. The orchestrator commits.
+- Read **Conventions** and **Lessons learned** below before you start.
+
+### Parallel work
+- Tasks run in parallel only if they touch separate crates or files. Each parallel agent gets its own git worktree (`isolation: "worktree"`).
+- Changes to `Cargo.toml` and `Cargo.lock` at the workspace root belong to the orchestrator, or to a single designated agent per round.
+
+### Milestone review (after each checkpoint)
+- The reviewer starts with fresh context. It gets `SPEC.md`, this file, and the checkpoint's diff, but not the orchestrator's summaries.
+- It runs the whole gate:
+  - `cargo xtask ci`, the local CI: fmt, clippy, tests and the Windows cross-check. There is no GitHub CI.
+  - the checkpoint's "done when" criteria
+- It fixes every problem it finds: bugs, deviations from the spec, inconsistencies, missing tests.
+- It does **not** redesign. If something needs a design change, it reports a note to the orchestrator instead.
+- Its report includes the gate commands it ran and their output.
+
+### Data
+- The orchestrator downloads the real dumps once, into `data/raw/` (gitignored). Agents do not download them again.
+- Agents work against generated fixtures. The real dumps are used only for the full-import "done when" checks.
+
+### GUI milestones
+Agents measure memory and startup time with scripts. The user checks the visual result.
+
+### Commits
+- One commit per checkpoint, made after the milestone review passes. It is pushed directly to `main`; there are no pull requests.
+- Commit message: `Checkpoint N: <title>`.
+
+### Retrospective (after each milestone review)
+The orchestrator looks at what went wrong: problems the reviewer had to fix, agents that drifted from their brief, briefs that were unclear. It records the fix in **Lessons learned** below and adjusts how it writes briefs. Lessons that turn out to be wrong or stale are corrected or removed.
+
+## Conventions
+- **Toolchain:** Rust 1.100.1 is pinned in `rust-toolchain.toml`, edition 2024. If `cargo` isn't on PATH in a shell, run `. "$HOME/.cargo/env"`.
+- **Dependencies:** versions live only in the root `[workspace.dependencies]`. Crates use `foo = { workspace = true }`. Cargo 1.100 warns about unused dependencies, so add a dep only when code uses it.
+- **Lints:** every crate has `[lints] workspace = true` (`unsafe_code` forbidden, clippy `all` warns, and CI turns warnings into errors).
+- **Errors:** `anyhow` in binaries (`importer`, `dict-cli`, `app`, `xtask`); typed `thiserror` errors in `dict-core`'s public API.
+- **Data files:** the importer reads `data/raw/kaikki-es-en.jsonl.gz` (pre-filtered by `xtask fetch`) and `data/raw/english-wordnet-2025.xml.gz`. Provenance is in `data/raw/manifest.toml`.
+- **eframe 0.38:** `eframe::App` requires `fn ui(&mut self, ui: &mut egui::Ui, frame: &mut Frame)`; there is no `update` any more.
+
+## Lessons learned
+_(Added by the retrospectives. Keep each lesson to one line: the problem and the rule that prevents it.)_
+- An unreachable URL (en-word.net) went into `sources.toml` unverified. Rule: check every external URL with a real request before it goes into config or a brief.
+- The spec changed mid-checkpoint and the running agent didn't learn of it (importer lib+bin). Rule: when SPEC.md changes, message every running agent whose scope it touches.
+- Fetch could leave a manifest describing a file that wasn't there. Rule: briefs for file-writing tools must state the failure invariants (what must hold on crash, error and partial write).
+- `cargo xtask` runs a debug build, which is too slow for multi-GB data. Rule: run real-data jobs with `cargo run --release -p xtask -- ...`.
