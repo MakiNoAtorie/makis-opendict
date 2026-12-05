@@ -20,6 +20,7 @@
 mod app;
 mod entry_view;
 mod fonts;
+mod hotkey;
 mod lists;
 mod missing_db;
 mod nav;

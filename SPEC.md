@@ -73,7 +73,7 @@ data/
   - The result is deterministic: the same inputs give an identical DB. Rows are inserted in sorted order.
   - It prints import stats (rows per table, skipped lines and their reasons) and writes them to `meta`.
 - `app` opens `dict.db` with `SQLITE_OPEN_READ_ONLY` and the URI flag `immutable=1`. That creates no `-wal`/`-shm` files and works from read-only bundle locations.
-- **DB location [decision]:** the app looks for the DB in this order: the `--db <path>` flag, the `OPENDICT_DB` environment variable, the platform data dir (`directories`, project `makis-opendict`, local data dir), and a file next to the executable. An explicit `--db` or `OPENDICT_DB` is authoritative: if it is set, nothing else is tried, so a typo can't silently open a different DB. If no DB is found, the app shows a screen that explains how to build or obtain one.
+- **DB location [decision]:** the app looks for the DB in this order: the `--db <path>` flag, the `OPENDICT_DB` environment variable, the platform data dir (`directories`, project `makis-opendict`, local data dir), and a file next to the executable (on macOS inside a `.app` bundle, also the folder that contains the `.app`, since the executable sits in `Contents/MacOS`). An explicit `--db` or `OPENDICT_DB` is authoritative: if it is set, nothing else is tried, so a typo can't silently open a different DB. If no DB is found, the app shows a screen that explains how to build or obtain one.
 - **Schema versioning:** `meta.schema_version` is an integer. The app refuses an incompatible DB and says so clearly.
 - **User DB:** `user.db` lives in the platform config/data dir. It is opened read-write and keeps its own migrations.
 
@@ -223,7 +223,6 @@ favorites(lang TEXT, word TEXT, pos TEXT, added_ts INTEGER, PRIMARY KEY(lang, wo
      - Shortcuts on non-US keyboard layouts: Cmd+[ / Cmd+] were not verified on a Latin American layout, where `[` is not on a base key. Check `Key::OpenBracket` delivery and offer a layout-independent alternative.
      - On macOS, Alt+←/→ rarely navigates, because the search box usually has focus and text. Revisit the rule.
      - A valid SQLite file with `user_version` 0 but unrelated tables at the `user.db` path would be migrated in place. Consider refusing a non-empty schema with `user_version` 0.
-     - Decide at packaging whether "next to the executable" should also check the folder containing the `.app`, since inside a bundle the executable is in `Contents/MacOS`.
 7. **In-app database update.** An "Update database" button, which is the only way the app ever goes online.
    - The download and kaikki filter code moves from `xtask` into the `updater` crate. `xtask fetch` then calls `updater`.
    - The button asks for confirmation and shows the download size (about 3 GB) and the expected time. The update then runs in the background with progress and can be cancelled: download → filter → import into `dict.db.tmp` in the platform data dir → atomic swap → reopen. The old DB stays in use until the swap. A failure or cancel leaves it untouched.
