@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use fixtures::kaikki::{entry, example, fixture_lines, sense, to_line, write_jsonl_gz};
+use fixtures::kaikki::{entry, example, fixture_lines, form_sense, sense, to_line, write_jsonl_gz};
 use fixtures::wordnet::{oewn_corpus, write_xml_gz};
 use importer::{Error, ImportOptions, ImportStats, Phase, Progress, import, tmp_path};
 use rusqlite::{Connection, OpenFlags};
@@ -96,7 +96,7 @@ fn strings(conn: &Connection, sql: &str, p: impl rusqlite::Params) -> Vec<String
 fn lemmas(conn: &Connection, form: &str) -> Vec<String> {
     let mut v = strings(
         conn,
-        "SELECT e.word || ' [' || e.pos || '] ' || coalesce(f.tags, '') FROM forms f
+        "SELECT e.word || ' [' || e.pos || '] ' || coalesce(f.tags, '') FROM forms_flat f
          JOIN entries e ON e.id = f.entry_id WHERE f.form = ?1",
         [form],
     );
@@ -107,7 +107,7 @@ fn lemmas(conn: &Connection, form: &str) -> Vec<String> {
 fn lemma_words(conn: &Connection, form: &str) -> Vec<String> {
     let mut v = strings(
         conn,
-        "SELECT DISTINCT e.word || ' ' || e.pos FROM forms f JOIN entries e ON e.id = f.entry_id
+        "SELECT DISTINCT e.word || ' ' || e.pos FROM forms_flat f JOIN entries e ON e.id = f.entry_id
          WHERE f.form = ?1",
         [form],
     );
@@ -195,7 +195,7 @@ fn plural_and_alt_of_links() {
     // The form_fold index sees both.
     let both = strings(
         &c,
-        "SELECT DISTINCT form FROM forms WHERE form_fold = 'anos' ORDER BY form",
+        "SELECT DISTINCT form FROM forms_flat WHERE form_fold = 'anos' ORDER BY form",
         [],
     );
     assert_eq!(both, ["anos", "años"]);
@@ -287,7 +287,11 @@ fn junk_forms_are_skipped() {
     let c = db();
     for junk in ["no-table-tags", "es-conj", "es-verb-ar", "-"] {
         assert_eq!(
-            count(&c, "SELECT count(*) FROM forms WHERE form = ?1", [junk]),
+            count(
+                &c,
+                "SELECT count(*) FROM forms_flat WHERE form = ?1",
+                [junk]
+            ),
             0,
             "{junk}"
         );
@@ -295,7 +299,7 @@ fn junk_forms_are_skipped() {
     assert_eq!(
         count(
             &c,
-            "SELECT count(*) FROM forms WHERE tags IS NULL OR tags = ''",
+            "SELECT count(*) FROM forms_flat WHERE tags IS NULL OR tags = ''",
             []
         ),
         0
@@ -310,7 +314,7 @@ fn junk_forms_are_skipped() {
     );
     let dups = count(
         &c,
-        "SELECT count(*) FROM (SELECT form, entry_id, tags FROM forms
+        "SELECT count(*) FROM (SELECT form, entry_id, tags FROM forms_flat
          GROUP BY form, entry_id, tags HAVING count(*) > 1)",
         [],
     );
@@ -480,8 +484,16 @@ fn noise_lines_are_counted_by_reason() {
 fn meta_contents() {
     let c = db();
     let (_, s) = corpus();
-    assert_eq!(meta(&c, "schema_version").as_deref(), Some("1"));
-    for t in ["entries", "senses", "examples", "translations", "forms"] {
+    assert_eq!(meta(&c, "schema_version").as_deref(), Some("2"));
+    for t in [
+        "entries",
+        "senses",
+        "examples",
+        "translations",
+        "tagsets",
+        "taggroups",
+        "forms",
+    ] {
         let n = count(&c, &format!("SELECT count(*) FROM {t}"), []);
         assert_eq!(meta(&c, &format!("stats.{t}")), Some(n.to_string()), "{t}");
         assert_eq!(s.rows_of(t), n as u64);
@@ -1202,4 +1214,317 @@ fn quotations_are_dropped_usage_examples_kept() {
             Some("3")
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Compact `forms` storage
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn forms_are_stored_grouped_and_read_back_through_dict_core() {
+    let c = db();
+    let (_, s) = corpus();
+    // The flat view has every (form, entry, tag set) row; the table one per (entry, form).
+    let flat = count(&c, "SELECT count(*) FROM forms_flat", []);
+    assert_eq!(s.counters["forms.flat_rows"], flat as u64);
+    assert!(flat > s.rows_of("forms") as i64);
+    // cantamos: one stored row with a group of two tag sets.
+    assert_eq!(
+        count(&c, "SELECT count(*) FROM forms WHERE form = 'cantamos'", []),
+        1
+    );
+    let rows = dict_core::forms::lookup_by_fold(&c, "cantamos").unwrap();
+    let tags: Vec<String> = rows.iter().map(|r| r.tags.join(" ")).collect();
+    assert_eq!(
+        tags,
+        [
+            "first-person indicative plural present",
+            "first-person indicative plural preterite"
+        ]
+    );
+    // form_fold only where it differs; lookups by fold see both spellings.
+    assert_eq!(
+        count(&c, "SELECT count(*) FROM forms WHERE form_fold = form", []),
+        0
+    );
+    let mut anos: Vec<String> = dict_core::forms::lookup_by_fold(&c, "anos")
+        .unwrap()
+        .into_iter()
+        .map(|r| r.form)
+        .collect();
+    anos.dedup();
+    assert_eq!(anos, ["anos", "años"]);
+    assert!(dict_core::forms::exists(&c, "fui").unwrap());
+    assert!(!dict_core::forms::exists(&c, "fuí").unwrap());
+    // Tag set ids follow the tag order; groups and ords are dense.
+    let tagsets = strings(&c, "SELECT tags FROM tagsets ORDER BY id", []);
+    let mut sorted = tagsets.clone();
+    sorted.sort();
+    assert_eq!(tagsets, sorted);
+    assert_eq!(
+        count(&c, "SELECT max(id) + 1 - count(*) FROM tagsets", []),
+        0
+    );
+    assert_eq!(
+        count(
+            &c,
+            "SELECT count(*) FROM (SELECT entry_id FROM forms GROUP BY entry_id
+             HAVING max(ord) + 1 != count(*) OR min(ord) != 0)",
+            []
+        ),
+        0
+    );
+    // An entry's inflection table, sorted by tags then form.
+    let ir: i64 = count(
+        &c,
+        "SELECT id FROM entries WHERE lang = 'es' AND word = 'ir' AND pos = 'verb'",
+        [],
+    );
+    let table = dict_core::forms::for_entry(&c, ir).unwrap();
+    assert!(table.iter().any(|r| r.form == "voy"));
+    let keys: Vec<(String, String)> = table
+        .iter()
+        .map(|r| (r.tags.join(" "), r.form.clone()))
+        .collect();
+    let mut sorted = keys.clone();
+    sorted.sort();
+    assert_eq!(keys, sorted);
+    assert_eq!(
+        table.len() as i64,
+        count(
+            &c,
+            "SELECT count(*) FROM forms_flat WHERE entry_id = ?1",
+            [ir]
+        )
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Chained form_of resolution
+// ---------------------------------------------------------------------------------------------
+
+/// A form-only entry with one `form_of` sense.
+fn form_of(lang: &str, word: &str, pos: &str, lemma: &str, tags: &[&str]) -> String {
+    to_line(
+        &entry(lang, word, pos)
+            .sense(form_sense("form of", lemma, tags.iter().copied()))
+            .build(),
+    )
+}
+
+fn headword(lang: &str, word: &str, pos: &str) -> String {
+    let e = entry(lang, word, pos).sense(sense([format!("gloss of {word}")]));
+    let e = if lang == "en" {
+        // Kept English headwords need data.
+        e.translation(fixtures::kaikki::translation("algo"))
+    } else {
+        e
+    };
+    to_line(&e.build())
+}
+
+#[test]
+fn chained_form_of_links_resolve_up_to_three_hops() {
+    let dir = TempDir::new("chains");
+    let lines = vec![
+        // notados → notado → notar: the tags of `notados` are kept.
+        headword("es", "notar", "verb"),
+        form_of("es", "notado", "verb", "notar", &["participle", "past"]),
+        form_of(
+            "es",
+            "notados",
+            "verb",
+            "notado",
+            &["masculine", "participle", "plural"],
+        ),
+        // trasmigrabais → trasmigrar (an alt form) → transmigrar.
+        headword("es", "transmigrar", "verb"),
+        to_line(
+            &entry("es", "trasmigrar", "verb")
+                .sense(
+                    sense(["alternative form of transmigrar"])
+                        .alt_of("transmigrar")
+                        .tags(["alternative"]),
+                )
+                .build(),
+        ),
+        form_of(
+            "es",
+            "trasmigrabais",
+            "verb",
+            "trasmigrar",
+            &["imperfect", "indicative", "plural", "second-person"],
+        ),
+        // Three hops resolve, four do not.
+        headword("es", "zeta", "noun"),
+        form_of("es", "zz1", "noun", "zeta", &["plural"]),
+        form_of("es", "zz2", "noun", "zz1", &["diminutive"]),
+        form_of("es", "zz3", "noun", "zz2", &["augmentative"]),
+        form_of("es", "zz4", "noun", "zz3", &["rare"]),
+        // A cycle, and a dead end.
+        form_of("es", "ciclo1", "noun", "ciclo2", &["plural"]),
+        form_of("es", "ciclo2", "noun", "ciclo1", &["plural"]),
+        form_of("es", "nada1", "noun", "inexistente", &["plural"]),
+        // An intermediate form of two lemmas: both are reached.
+        headword("es", "mediar", "verb"),
+        headword("es", "medir", "verb"),
+        to_line(
+            &entry("es", "medio", "verb")
+                .sense(form_sense("form of", "mediar", ["present"]))
+                .sense(form_sense("form of", "medir", ["subjunctive"]))
+                .build(),
+        ),
+        form_of("es", "medios", "verb", "medio", &["plural"]),
+        // The intermediate's links with the chain's pos are preferred.
+        headword("es", "vlema", "verb"),
+        headword("es", "nlema", "noun"),
+        form_of("es", "posy", "verb", "vlema", &["gerund"]),
+        form_of("es", "posy", "noun", "nlema", &["plural"]),
+        form_of("es", "posx", "verb", "posy", &["feminine"]),
+        // English too.
+        headword("en", "run", "verb"),
+        form_of("en", "ran", "verb", "run", &["past"]),
+        to_line(
+            &entry("en", "rann", "verb")
+                .sense(
+                    sense(["obsolete spelling of ran"])
+                        .alt_of("ran")
+                        .tags(["obsolete"]),
+                )
+                .build(),
+        ),
+    ];
+    write_lines(&dir, lines);
+    let s = run(&dir).unwrap();
+    let c = open(&dir.path().join("dict.db"));
+
+    assert_eq!(
+        lemmas(&c, "notados"),
+        ["notar [verb] masculine participle plural"]
+    );
+    assert_eq!(lemmas(&c, "notado"), ["notar [verb] participle past"]);
+    assert_eq!(
+        lemmas(&c, "trasmigrabais"),
+        ["transmigrar [verb] imperfect indicative plural second-person"]
+    );
+    assert_eq!(lemmas(&c, "zz3"), ["zeta [noun] augmentative"]);
+    assert!(lemmas(&c, "zz4").is_empty());
+    assert!(lemmas(&c, "ciclo1").is_empty());
+    assert!(lemmas(&c, "nada1").is_empty());
+    assert_eq!(
+        lemmas(&c, "medios"),
+        ["mediar [verb] plural", "medir [verb] plural"]
+    );
+    assert_eq!(lemmas(&c, "posx"), ["vlema [verb] feminine"]);
+    assert_eq!(lemmas(&c, "rann"), ["run [verb] obsolete"]);
+    // Form-only words in the chain are still not headwords.
+    assert!(entry_keys(&c, "notado").is_empty());
+
+    let n = |k: &str| s.counters.get(k).copied().unwrap_or(0);
+    // notados, trasmigrabais, zz2, medios, posx.
+    assert_eq!(n("es.links.resolved_hops.2"), 5);
+    assert_eq!(n("es.links.resolved_hops.3"), 1);
+    assert_eq!(n("es.links.unresolved.too_deep"), 1);
+    assert_eq!(n("es.links.unresolved.cycle"), 2);
+    assert_eq!(n("es.links.unresolved.dead_end"), 1);
+    assert_eq!(n("es.links.unresolved_lemma"), 4);
+    assert_eq!(n("en.links.resolved_hops.2"), 1);
+    assert_eq!(n("en.links.resolved_hops.1"), 1);
+    assert_eq!(
+        meta(&c, "stats.es.links.resolved_hops.3").as_deref(),
+        Some("1")
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// kaikki `name` ↔ OEWN `n`
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn proper_nouns_match_oewn_nouns() {
+    use fixtures::wordnet::{lexicon, synset};
+    let dir = TempDir::new("names");
+    let xml = lexicon()
+        .synset(
+            synset(1, 'n')
+                .member("Paris")
+                .member("City of Light")
+                .definition("the capital of France"),
+        )
+        .synset(
+            synset(2, 'n')
+                .member("Lent")
+                .member("Lententide")
+                .definition("a period of fasting"),
+        )
+        .synset(
+            synset(3, 'n')
+                .member("Andes")
+                .member("Andes Mountains")
+                .definition("a mountain range"),
+        )
+        .build();
+    write_xml_gz(&xml, &dir.path().join(OEWN_FILE)).unwrap();
+    let lines = vec![
+        // No Wiktionary data: kept because OEWN has Paris as a noun.
+        to_line(
+            &entry("en", "Paris", "name")
+                .sense(sense(["The capital city of France."]))
+                .build(),
+        ),
+        // A kept noun of the same word wins: the bare `name` entry is dropped with its forms.
+        to_line(
+            &entry("en", "Lent", "name")
+                .sense(sense(["A period of fasting before Easter."]))
+                .form("Lents", ["plural"])
+                .build(),
+        ),
+        to_line(
+            &entry("en", "Lent", "noun")
+                .sense(sense(["The season of Lent."]))
+                .translation(fixtures::kaikki::translation("Cuaresma"))
+                .build(),
+        ),
+        // Kept for its translation; OEWN relations attach to it.
+        to_line(
+            &entry("en", "Andes", "name")
+                .sense(sense(["A mountain range."]))
+                .translation(fixtures::kaikki::translation("Andes"))
+                .build(),
+        ),
+    ];
+    write_lines(&dir, lines);
+    let s = run(&dir).unwrap();
+    let c = open(&dir.path().join("dict.db"));
+
+    assert_eq!(en_keys(&c, "Paris"), ["name 0"]);
+    assert_eq!(
+        glosses(&c, "Paris", "name"),
+        ["The capital city of France."]
+    );
+    assert_eq!(
+        relations(&c, "Paris", "name"),
+        ["syn City of Light@-|the capital of France|oewn"]
+    );
+    assert_eq!(en_keys(&c, "Lent"), ["noun 0"]);
+    assert_eq!(
+        relations(&c, "Lent", "noun"),
+        ["syn Lententide@-|a period of fasting|oewn"]
+    );
+    assert!(lemmas(&c, "Lents").is_empty());
+    assert_eq!(en_keys(&c, "Andes"), ["name 0"]);
+    assert_eq!(
+        relations(&c, "Andes", "name"),
+        ["syn Andes Mountains@-|a mountain range|oewn"]
+    );
+    // The other synset members still get OEWN-only entries.
+    assert_eq!(en_keys(&c, "City of Light"), ["noun 0"]);
+    let c_ = &s.counters;
+    assert_eq!(c_["en.kept.oewn_name"], 2);
+    assert_eq!(c_["en.dropped.name_noun_kept"], 1);
+    assert_eq!(c_["en.oewn.attached_name"], 2);
+    assert_eq!(c_["forms.on_dropped_entry"], 1);
+    // City of Light, Lententide, Andes Mountains.
+    assert_eq!(c_["en.entries.oewn_only"], 3);
+    assert_eq!(c_["en.entries.total"], 6);
 }

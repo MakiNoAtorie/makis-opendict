@@ -6,7 +6,11 @@
 //! senses is kept (per line, before merging) iff at least one of these holds:
 //! - it has a Spanish translation item with a non-empty `word` (entry level, or on a real sense);
 //! - it has a usable synonym/antonym item (entry level, or on a real sense);
-//! - OEWN has the same lemma *and* mapped part of speech.
+//! - OEWN has the same lemma *and* mapped part of speech;
+//! - it is a proper noun (kaikki pos `name`) and OEWN has the lemma as a noun (`n`): kaikki has
+//!   no `noun` pos for proper nouns, so `Paris` [name] stands for OEWN's `Paris` [n]. This holds
+//!   only while no kaikki `noun` entry of the same word is kept: a `name` entry kept for this
+//!   reason alone is dropped again in [`finish`] if one is (`en.dropped.name_noun_kept`).
 //!
 //! Otherwise it is dropped and counted (`en.not_kept.oewn_other_pos` when OEWN has the lemma
 //! with another pos, else `en.not_kept.no_data`). Its `form_of`/`alt_of` links are still added;
@@ -31,7 +35,8 @@
 //! - OEWN (`source='oewn'`, `sense_id NULL`): for each synset of the entry's (lemma, pos), the
 //!   other members (`syn`), and the antonym targets of that sense (`ant`); `sense_label` is the
 //!   synset definition, which groups them. They attach to the kept entry of that (word, pos)
-//!   with the lowest etymology number, or to a new OEWN-only entry.
+//!   with the lowest etymology number; for an OEWN noun with no kept `noun` entry, to the kept
+//!   `name` entry of the word (`en.oewn.attached_name`); else to a new OEWN-only entry.
 //!
 //! # Merging
 //! Duplicate lines merge by `(lang, word, pos, etym_no)` (senses appended). Translations are
@@ -52,6 +57,12 @@ use crate::store::{
 };
 
 pub(crate) const LANG: &str = "en";
+
+/// kaikki's pos for proper nouns; OEWN files them under `n`.
+const NAME_POS: &str = "name";
+
+/// Keep reason of a `name` entry matched to an OEWN noun.
+const OEWN_NAME: &str = "oewn_name";
 
 /// Why a relation item's word is not stored, or `None` if it is a term.
 fn relation_skip(word: &str, head_fold: &str) -> Option<&'static str> {
@@ -220,12 +231,15 @@ pub(crate) fn handle(
     );
 
     let in_oewn = oewn.is_some_and(|o| o.group(word, pos).is_some());
+    let name_in_oewn = pos == NAME_POS && oewn.is_some_and(|o| o.group(word, "noun").is_some());
     let reason = if !got.translations.is_empty() {
         "translations"
     } else if !got.relations.is_empty() {
         "relations"
     } else if in_oewn {
         "oewn"
+    } else if name_in_oewn {
+        OEWN_NAME
     } else {
         let other_pos = oewn.is_some_and(|o| {
             ["noun", "verb", "adj", "adv"]
@@ -261,6 +275,9 @@ pub(crate) fn handle(
     let base = e.senses.len() as u32;
     e.senses.extend(real);
     let en = e.en.get_or_insert_with(Box::default);
+    // Only if every line of the entry was kept for this reason alone. (Every kept line adds a
+    // real sense, so `base == 0` means a new entry.)
+    en.kept_as_oewn_name = reason == OEWN_NAME && (base == 0 || en.kept_as_oewn_name);
     for ((sense, label, term, _), tags) in got.translations.into_iter().zip(tags) {
         en.translations.push(TransData {
             sense: sense.map(|s| s + base),
@@ -434,12 +451,35 @@ pub(crate) fn finish(store: &mut Store, oewn: Option<&Oewn>, c: &mut Counters) {
                 *slot = (e.etym_no, i as u32);
             }
         }
-        let targets: Vec<Option<u32>> = o
+        // `name` entries kept only to stand for an OEWN noun that has a kept `noun` entry.
+        let dropped: Vec<usize> = store
+            .entries()
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                e.lang == LANG
+                    && *e.pos == *NAME_POS
+                    && e.en.as_ref().is_some_and(|en| en.kept_as_oewn_name)
+                    && kept.contains_key(&(&*e.word, "noun"))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        // A noun with no kept `noun` entry falls back to the `name` entry (none of those was
+        // dropped: dropping needs a kept noun).
+        let targets: Vec<Option<(u32, bool)>> = o
             .groups
             .iter()
-            .map(|g| kept.get(&(&*g.lemma, g.pos)).map(|x| x.1))
+            .map(|g| match kept.get(&(&*g.lemma, g.pos)) {
+                Some(x) => Some((x.1, false)),
+                None if g.pos == "noun" => kept.get(&(&*g.lemma, NAME_POS)).map(|x| (x.1, true)),
+                None => None,
+            })
             .collect();
         drop(kept);
+        for i in dropped {
+            store.entries_mut()[i].dropped = true;
+            bump(c, "en.dropped.name_noun_kept");
+        }
 
         for (gi, g) in o.groups.iter().enumerate() {
             let defs: Vec<&Arc<str>> = g
@@ -448,8 +488,11 @@ pub(crate) fn finish(store: &mut Store, oewn: Option<&Oewn>, c: &mut Counters) {
                 .filter_map(|s| o.synsets[s.synset as usize].definition.as_ref())
                 .collect();
             let idx = match targets[gi] {
-                Some(i) => {
+                Some((i, name)) => {
                     bump(c, "en.oewn.attached");
+                    if name {
+                        bump(c, "en.oewn.attached_name");
+                    }
                     i
                 }
                 None if defs.is_empty() => {
@@ -491,7 +534,7 @@ pub(crate) fn finish(store: &mut Store, oewn: Option<&Oewn>, c: &mut Counters) {
 
     let mut n_en = 0u64;
     for e in store.entries_mut() {
-        if e.lang != LANG {
+        if e.lang != LANG || e.dropped {
             continue;
         }
         n_en += 1;

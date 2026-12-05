@@ -73,7 +73,7 @@ data/
   - The result is deterministic: the same inputs give an identical DB. Rows are inserted in sorted order.
   - It prints import stats (rows per table, skipped lines and their reasons) and writes them to `meta`.
 - `app` opens `dict.db` with `SQLITE_OPEN_READ_ONLY` and the URI flag `immutable=1`. That creates no `-wal`/`-shm` files and works from read-only bundle locations.
-- **DB location [decision]:** the app looks for the DB in this order: the `--db <path>` flag, the `OPENDICT_DB` environment variable, the platform data dir (`directories`), and a file next to the executable. If no DB is found, the app shows a screen that explains how to build or obtain one.
+- **DB location [decision]:** the app looks for the DB in this order: the `--db <path>` flag, the `OPENDICT_DB` environment variable, the platform data dir (`directories`, project `makis-opendict`, local data dir), and a file next to the executable. An explicit `--db` or `OPENDICT_DB` is authoritative: if it is set, nothing else is tried, so a typo can't silently open a different DB. If no DB is found, the app shows a screen that explains how to build or obtain one.
 - **Schema versioning:** `meta.schema_version` is an integer. The app refuses an incompatible DB and says so clearly.
 - **User DB:** `user.db` lives in the platform config/data dir. It is opened read-write and keeps its own migrations.
 
@@ -94,13 +94,18 @@ translations(entry_id INT, sense_id INT NULL,       -- sense_id NULL: not matche
              sense_label TEXT NULL,                  -- Wiktionary translation-table label, e.g. 'animal'
              target_lang TEXT, term TEXT, term_fold TEXT, tags TEXT,
              source TEXT);                           -- source: 'gloss' | 'wikt-translations'
-forms(form TEXT, form_fold TEXT, entry_id INT, tags TEXT);  -- inflection -> lemma entry
+-- inflection -> lemma entry, stored compactly (read it only through dict_core::forms):
+tagsets(id INTEGER PRIMARY KEY, tags TEXT);          -- ids in tag-string order; '' = no tags
+taggroups(id INT, tagset INT, PRIMARY KEY(id, tagset)) WITHOUT ROWID;
+forms(entry_id INT, ord INT, form TEXT, form_fold TEXT NULL,  -- form_fold NULL when equal to form
+      taggroup INT, PRIMARY KEY(entry_id, ord)) WITHOUT ROWID; -- one row per (entry, form)
+-- forms_flat: a view with the logical rows (form, form_fold, entry_id, tags), for debugging
 relations(entry_id INT, sense_id INT NULL, kind TEXT,       -- 'syn' | 'ant'
           sense_label TEXT NULL,                            -- wikt: sense label; oewn: synset definition (groups synonyms)
           term TEXT, source TEXT);                          -- 'oewn' | 'wikt'
 -- text columns are NOT NULL except ipa, tags, examples.translation, relations.sense_id; meta is WITHOUT ROWID
 CREATE INDEX ... ON entries(lang, word_fold);
-CREATE INDEX ... ON forms(form_fold);  -- plus forms(entry_id)
+CREATE INDEX ... ON forms(coalesce(form_fold, form));
 CREATE INDEX ... ON translations(target_lang, term_fold);  -- plus translations(sense_id)
 -- plus senses(entry_id, ord), examples(sense_id, ord), relations(entry_id)
 CREATE VIRTUAL TABLE gloss_fts USING fts5(gloss, content='senses', content_rowid='id', tokenize='unicode61 remove_diacritics 2');
@@ -123,7 +128,11 @@ favorites(lang TEXT, word TEXT, pos TEXT, added_ts INTEGER, PRIMARY KEY(lang, wo
   3. inflected form → lemma
   4. prefix match, shorter first
   5. FTS gloss hit
-  Within a tier, entries with more senses come first. There is no frequency data, so sense count stands in for it.
+  Within a tier, entries with more senses come first. There is no frequency data, so sense count stands in for it. Refinements:
+  - Tier 1 ignores case but not diacritics (`AÑO` is exact for `año`).
+  - In tier 3, lemmas reached through a form spelled exactly like the query come first (`anos` → `ano` before `año`).
+  - Tier 5 orders by FTS relevance (bm25) first, because sense count favours long entries that mention a word only in passing.
+  - Autocomplete lists folded-equal headwords first, then the lemmas of the typed text if it is an inflected form, then prefix matches, shorter first.
 - **Lemma resolution:** this needs both kaikki mechanisms:
   - the `forms` arrays on lemma entries
   - entries whose senses are `form_of`/`alt_of`. For example, `fui` → `ir` and `ser`.
@@ -167,7 +176,7 @@ favorites(lang TEXT, word TEXT, pos TEXT, added_ts INTEGER, PRIMARY KEY(lang, wo
    *Done when:* `cargo xtask ci` passes, including the Windows cross-check, and `xtask fetch` downloads the dumps and records their SHA-256 and metadata in `data/raw/manifest.toml`.
 1. **Importer: ES→EN.** Stream-parse the Spanish (`lang_code == "es"`) entries of the raw dump into entries, senses, examples, forms, and gloss translations. Folding (`dict_core::fold`) is built here, because the importer needs it for `word_fold`/`form_fold`.
    *Done when:*
-   - the row counts are within the expected range and are logged to `meta`. Ranges, from the 2026-10-30 dump (814k Spanish lines, 85% of them form-only): `es` entries 100k–135k, senses 120k–180k, examples 5k–10k (usage examples only; quotations are dropped, see "Data sources → Examples": 6.9k kept, 13k dropped), forms 1.5M–2.6M (1.67M usable lemma `forms` rows plus 731k `form_of`/`alt_of` links, before deduplication)
+   - the row counts are within the expected range and are logged to `meta`. Ranges, from the 2026-10-30 dump (814k Spanish lines, 85% of them form-only): `es` entries 100k–135k, senses 120k–180k, examples 5k–10k (usage examples only; quotations are dropped, see "Data sources → Examples": 6.9k kept, 13k dropped), forms 1.5M–2.6M logical rows (`stats.forms.flat_rows`: 1.67M usable lemma `forms` rows plus 731k `form_of`/`alt_of` links, before deduplication)
    - `importer --sample canción` prints the entry
    - `fui` resolves to `ir` and `ser`
    - the full import takes under 10 minutes on a dev machine

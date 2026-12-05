@@ -9,6 +9,15 @@ publish.workspace = true
 [dependencies]
 dict-core = { workspace = true }
 anyhow = { workspace = true }
+clap = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+# Path deps: the root has no workspace entry for `importer`; `fixtures` uses a path too, to
+# match it.
+importer = { path = "../importer" }
+fixtures = { path = "../fixtures" }
+rusqlite = { workspace = true }
 
 [lints]
 workspace = true

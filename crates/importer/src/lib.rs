@@ -11,10 +11,13 @@
 //!    shared in-memory [`store::Store`].
 //! 2. **Finalize**: match English translation/synonym labels to senses, add OEWN relations and
 //!    OEWN-only entries, deduplicate ([`en::finish`]); resolve form→lemma links against all
-//!    headwords, assign entry ids in sorted order.
+//!    headwords, following chains through form-only words up to 3 links (`Resolver` in
+//!    [`store`]); assign entry ids in sorted order.
 //! 3. **Write** `<out>.tmp`: bulk-load pragmas, tables and indexes, the entries with their
 //!    senses, examples, translations and relations; drop those from memory; then build, sort,
-//!    deduplicate and write `forms`; `meta`, FTS `rebuild` + `optimize`, `ANALYZE`, `VACUUM`,
+//!    deduplicate and write the `forms` rows, grouped per (entry, form) into the compact
+//!    `tagsets`/`taggroups`/`forms` layout (see `dict_core::schema`); `meta`, FTS `rebuild` +
+//!    `optimize`, `ANALYZE`, `VACUUM`,
 //!    close; then rename atomically to `out`.
 //!
 //! # Memory
@@ -294,10 +297,14 @@ fn run(
     } = model;
     let (mut rows, by_source) = w.insert_entries(&entries, &order, &folds, &tags)?;
     drop((entries, order, folds));
-    let forms = forms.build(&tags, &mut counters);
-    let n_forms = w.insert_forms(&forms, &tags)?;
-    drop(forms);
-    rows.insert(4, ("forms", n_forms));
+    let forms = forms.build(&mut counters);
+    let tables = forms.tables(&tags);
+    let form_rows = w.insert_forms(&forms, &tables, &tags)?;
+    drop((forms, tables));
+    // After `translations`, in table order.
+    for (i, r) in form_rows.into_iter().enumerate() {
+        rows.insert(4 + i, r);
+    }
     stats.rows = rows.into_iter().map(|(t, n)| (t.to_owned(), n)).collect();
     for (k, n) in by_source {
         counters.insert(k.to_owned(), n);

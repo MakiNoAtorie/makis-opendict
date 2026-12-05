@@ -1,20 +1,33 @@
 //! The `dict.db` schema.
 //!
 //! The importer bulk-loads faster without indexes, so the DDL is split in two:
-//! [`DICT_TABLES`] (tables and the FTS table) and [`DICT_INDEXES`] (plain indexes).
+//! [`DICT_TABLES`] (tables, the FTS table and a view) and [`DICT_INDEXES`] (plain indexes).
 //! [`DICT_SCHEMA`] is their concatenation.
 //!
 //! - [`create_dict_schema`] runs the tables only and inserts the `schema_version` meta row.
 //! - [`create_dict_indexes`] runs the indexes; call it after bulk loading.
 //!
 //! A finished `dict.db` has both.
+//!
+//! # `forms`: inflected form → lemma entry
+//! Logically a set of `(form, form_fold, entry_id, tags)` rows (2.4M on the real dump), stored
+//! compactly and losslessly; [`crate::forms`] is the only reader, and the `forms_flat` view
+//! shows the logical rows (for debugging and tests, not for the hot path):
+//! - `tagsets`: each distinct tag set once (`''` for none). Ids are assigned in `tags` order,
+//!   so ordering by id orders by the tag string.
+//! - `taggroups`: each distinct *set* of tag sets once. One `(form, entry)` usually has several
+//!   tag sets (`cantamos`: present and preterite), so it is stored as one `forms` row.
+//! - `forms`: one row per `(entry_id, form)`, clustered on `(entry_id, ord)` (WITHOUT ROWID),
+//!   so an entry's inflection table is one range scan and needs no index. `form_fold` is NULL
+//!   when it equals `form` (most forms are already folded); `forms_fold` indexes
+//!   `coalesce(form_fold, form)`, and lookups must use that exact expression.
 
 use rusqlite::Connection;
 
 use crate::Error;
 
 /// Version of the `dict.db` schema. The app refuses a DB whose `meta.schema_version` differs.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 // The DDL lives in macros so `DICT_SCHEMA` can be a compile-time `concat!` of the two parts.
 macro_rules! tables_ddl {
@@ -35,7 +48,19 @@ CREATE TABLE translations(entry_id INTEGER NOT NULL,
   target_lang TEXT NOT NULL, term TEXT NOT NULL, term_fold TEXT NOT NULL,
   tags TEXT,                                               -- space-separated
   source TEXT NOT NULL);                                   -- 'gloss' | 'wikt-translations'
-CREATE TABLE forms(form TEXT NOT NULL, form_fold TEXT NOT NULL, entry_id INTEGER NOT NULL, tags TEXT);
+CREATE TABLE tagsets(id INTEGER PRIMARY KEY,                -- ids follow `tags` order
+  tags TEXT NOT NULL);                                     -- space-separated, sorted; '' = none
+CREATE TABLE taggroups(id INTEGER NOT NULL, tagset INTEGER NOT NULL,
+  PRIMARY KEY(id, tagset)) WITHOUT ROWID;                  -- a set of tag sets
+CREATE TABLE forms(entry_id INTEGER NOT NULL, ord INTEGER NOT NULL,  -- ord: by form, per entry
+  form TEXT NOT NULL,
+  form_fold TEXT,                                          -- NULL when equal to `form`
+  taggroup INTEGER NOT NULL,                               -- every tag set of (form, entry)
+  PRIMARY KEY(entry_id, ord)) WITHOUT ROWID;
+CREATE VIEW forms_flat AS                                  -- one row per (form, entry, tag set)
+  SELECT f.form, coalesce(f.form_fold, f.form) AS form_fold, f.entry_id,
+         nullif(t.tags, '') AS tags
+  FROM forms f JOIN taggroups g ON g.id = f.taggroup JOIN tagsets t ON t.id = g.tagset;
 CREATE TABLE relations(entry_id INTEGER NOT NULL, sense_id INTEGER, kind TEXT NOT NULL,  -- 'syn' | 'ant'
   sense_label TEXT,                                        -- wikt: sense label; oewn: synset definition
   term TEXT NOT NULL, source TEXT NOT NULL);               -- 'oewn' | 'wikt'
@@ -54,14 +79,13 @@ CREATE INDEX examples_sense ON examples(sense_id, ord);
 CREATE INDEX translations_entry ON translations(entry_id);
 CREATE INDEX translations_sense ON translations(sense_id);
 CREATE INDEX translations_lang_fold ON translations(target_lang, term_fold);
-CREATE INDEX forms_fold ON forms(form_fold);
-CREATE INDEX forms_entry ON forms(entry_id);
+CREATE INDEX forms_fold ON forms(coalesce(form_fold, form));
 CREATE INDEX relations_entry ON relations(entry_id);
 "
     };
 }
 
-/// Tables and the FTS5 table (no indexes).
+/// Tables, the FTS5 table and the `forms_flat` view (no indexes).
 pub const DICT_TABLES: &str = tables_ddl!();
 
 /// Plain indexes. Created after bulk loading.
@@ -122,7 +146,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(v.parse::<i64>().unwrap(), SCHEMA_VERSION);
-        assert_eq!(v, "1");
+        assert_eq!(v, "2");
     }
 
     #[test]
@@ -139,7 +163,7 @@ mod tests {
         };
         assert_eq!(count(&conn), 0);
         create_dict_indexes(&conn).unwrap();
-        assert_eq!(count(&conn), 9);
+        assert_eq!(count(&conn), 8);
     }
 
     #[test]

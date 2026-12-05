@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use rusqlite::{Connection, params};
 
-use crate::store::{EntryData, Finalized, Forms, RelSource, TagInterner, merge_forms};
+use dict_core::fold;
+
+use crate::store::{EntryData, Finalized, FormTables, Forms, RelSource, TagInterner};
 use crate::{Error, Phase, Progress};
 
 /// Rows between cancel checks / progress reports while inserting.
@@ -217,27 +219,56 @@ impl<'a> Writer<'a> {
         ))
     }
 
-    /// Inserts the `forms` rows (already sorted and deduplicated). Returns how many.
-    pub fn insert_forms(&mut self, forms: &Forms, tags: &TagInterner) -> Result<u64, Error> {
+    /// Inserts `tagsets`, `taggroups` and `forms` (rows already sorted and deduplicated), in
+    /// primary key order. Returns the row counts per table, in table order.
+    pub fn insert_forms(
+        &mut self,
+        forms: &Forms,
+        ft: &FormTables,
+        tags: &TagInterner,
+    ) -> Result<RowCounts, Error> {
         let t = &mut self.ticker;
         t.check(Phase::Writing)?;
         let tx = self.conn.unchecked_transaction()?;
-        let n = {
+        let mut n_groups = 0u64;
+        {
+            let mut ins_tagset = tx.prepare("INSERT INTO tagsets(id, tags) VALUES (?1, ?2)")?;
+            for (id, &tag) in ft.tagsets.iter().enumerate() {
+                ins_tagset.execute(params![id as i64, tags.get(tag)])?;
+                t.tick()?;
+            }
+            let mut ins_group = tx.prepare("INSERT INTO taggroups(id, tagset) VALUES (?1, ?2)")?;
+            for (id, members) in ft.groups.iter().enumerate() {
+                for &m in members.iter() {
+                    ins_group.execute(params![id as i64, m])?;
+                    n_groups += 1;
+                    t.tick()?;
+                }
+            }
             let mut ins_form = tx.prepare(
-                "INSERT INTO forms(form, form_fold, entry_id, tags) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO forms(entry_id, ord, form, form_fold, taggroup)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
-            merge_forms(forms, tags, |f| {
-                ins_form.execute(params![
-                    f.form(&forms.strs),
-                    f.form_fold(&forms.strs),
-                    f.entry,
-                    tags.get_opt(f.tags)
-                ])?;
+            let mut buf = Vec::new();
+            let (mut last_entry, mut ord) = (0u32, 0i64);
+            forms.for_each_pair(|entry, form, tag_ids| {
+                if entry != last_entry {
+                    (last_entry, ord) = (entry, 0);
+                }
+                let f = fold(form);
+                let form_fold = (f != form).then_some(f);
+                let group = ft.group_id(tag_ids, &mut buf);
+                ins_form.execute(params![entry, ord, form, form_fold, group])?;
+                ord += 1;
                 t.tick()
-            })?
-        };
+            })?;
+        }
         tx.commit()?;
-        Ok(n)
+        Ok(vec![
+            ("tagsets", ft.tagsets.len() as u64),
+            ("taggroups", n_groups),
+            ("forms", ft.n_rows),
+        ])
     }
 
     pub fn insert_meta(&mut self, rows: &[(String, String)]) -> Result<(), Error> {

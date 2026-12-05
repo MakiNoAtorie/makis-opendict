@@ -1,9 +1,303 @@
-//! Command-line query tool. Implemented in checkpoint 3.
+//! Command-line query tool over `dict_core` (and the target of the benchmarks).
+//!
+//! - `dict-cli query --dir es-en|en-es|syn <q>`: ranked hits, EN→ES reverse hits, then the
+//!   top entry in full.
+//! - `dict-cli complete --dir … <prefix>`: autocomplete suggestions.
+//! - `dict-cli entry <id>`: one entry in full.
+//! - `dict-cli fulltext --dir … <q>`: gloss search.
+//! - `dict-cli info`: schema version, sources, stats. `dict-cli plans`: query plans.
+//!
+//! Every command takes `--db <path>` (else `OPENDICT_DB`, the data dir, next to the
+//! executable) and `--json`. A missing DB lists the places tried and exits with status 2.
 
-fn main() -> anyhow::Result<()> {
-    println!(
-        "dict-cli: not implemented yet (schema v{})",
-        dict_core::SCHEMA_VERSION
-    );
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::Context as _;
+use clap::{Parser, Subcommand};
+use dict_core::{
+    Completion, Dict, Direction, Entry, EntryId, EntrySummary, Hit, LookupResult, ReverseHit, Tier,
+    describe_tags,
+};
+use serde_json::{Value, json};
+
+#[derive(Parser)]
+#[command(
+    name = "dict-cli",
+    about = "Query an offline Spanish-English dictionary"
+)]
+struct Cli {
+    /// Path to dict.db (default: OPENDICT_DB, the data dir, or next to the executable).
+    #[arg(long, global = true)]
+    db: Option<PathBuf>,
+    /// Print JSON instead of text.
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Ranked lookup, then the top entry in full.
+    Query {
+        /// es-en, en-es or syn.
+        #[arg(long, default_value = "es-en")]
+        dir: Direction,
+        /// Most hits printed.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        query: String,
+    },
+    /// Prefix autocomplete.
+    Complete {
+        #[arg(long, default_value = "es-en")]
+        dir: Direction,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        prefix: String,
+    },
+    /// One entry by id.
+    Entry { id: i64 },
+    /// Full-text search in glosses.
+    Fulltext {
+        #[arg(long, default_value = "es-en")]
+        dir: Direction,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        query: String,
+    },
+    /// Schema version, data sources and import stats.
+    Info,
+    /// EXPLAIN QUERY PLAN of the search queries (debugging).
+    Plans,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let loc = dict_core::locate_db(cli.db.as_deref());
+    let Some(path) = loc.found else {
+        eprintln!("dict-cli: no dictionary database found. Tried:");
+        for c in &loc.tried {
+            eprintln!("  {} ({})", c.path.display(), c.source.describe());
+        }
+        eprintln!("Build one with `importer build --data data/raw --out <path>`.");
+        return ExitCode::from(2);
+    };
+    match run(&cli, &path) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("dict-cli: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: &Cli, path: &std::path::Path) -> anyhow::Result<()> {
+    let dict = Dict::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut out = String::new();
+    match &cli.cmd {
+        Cmd::Query { dir, limit, query } => {
+            let res = dict.lookup(query, *dir)?;
+            let top = res.best().map(|h| dict.entry(h.entry.id)).transpose()?;
+            if cli.json {
+                out = json!({
+                    "query": res.query,
+                    "direction": res.direction.as_str(),
+                    "hits": res.hits.iter().take(*limit).map(hit_json).collect::<Vec<_>>(),
+                    "reverse": res.reverse.iter().take(*limit).map(reverse_json).collect::<Vec<_>>(),
+                    "entry": top.as_ref().map(entry_json),
+                })
+                .to_string();
+            } else {
+                write_lookup(&mut out, &res, *limit);
+                if let Some(e) = top {
+                    out.push('\n');
+                    out.push_str(&e.to_plain_text());
+                }
+            }
+        }
+        Cmd::Complete { dir, limit, prefix } => {
+            let c = dict.complete(prefix, *dir, *limit)?;
+            if cli.json {
+                out = Value::Array(c.iter().map(completion_json).collect()).to_string();
+            } else {
+                for c in &c {
+                    match &c.form {
+                        Some(f) => out.push_str(&format!("{}  (← {f})\n", c.word)),
+                        None => out.push_str(&format!("{}\n", c.word)),
+                    }
+                }
+            }
+        }
+        Cmd::Entry { id } => {
+            let e = dict.entry(EntryId(*id))?;
+            out = if cli.json {
+                entry_json(&e).to_string()
+            } else {
+                e.to_plain_text()
+            };
+        }
+        Cmd::Fulltext { dir, limit, query } => {
+            let hits = dict.fulltext(query, *dir, *limit)?;
+            if cli.json {
+                out = Value::Array(hits.iter().map(hit_json).collect()).to_string();
+            } else {
+                for (i, h) in hits.iter().enumerate() {
+                    write_hit(&mut out, i + 1, h);
+                }
+            }
+        }
+        Cmd::Info => {
+            let m = dict.meta();
+            if cli.json {
+                out = json!({
+                    "path": dict.path().display().to_string(),
+                    "schema_version": m.schema_version,
+                    "meta": m.rows(),
+                })
+                .to_string();
+            } else {
+                out.push_str(&format!(
+                    "{}\nschema version {}\n",
+                    dict.path().display(),
+                    m.schema_version
+                ));
+                for s in m.sources() {
+                    out.push_str(&format!(
+                        "source {}: {} [{}]\n",
+                        s.id,
+                        s.name().unwrap_or("?"),
+                        s.license().unwrap_or("?")
+                    ));
+                }
+                for (k, v) in m.stats() {
+                    out.push_str(&format!("  {k} = {v}\n"));
+                }
+            }
+        }
+        Cmd::Plans => {
+            for (name, plan) in dict.query_plans()? {
+                out.push_str(&format!("{name}:\n"));
+                for l in plan {
+                    out.push_str(&format!("  {l}\n"));
+                }
+            }
+        }
+    }
+    if cli.json {
+        out.push('\n');
+    }
+    std::io::stdout().write_all(out.as_bytes())?;
     Ok(())
+}
+
+fn write_lookup(out: &mut String, res: &LookupResult, limit: usize) {
+    out.push_str(&format!(
+        "query {:?} ({}): {} hit(s)\n",
+        res.query,
+        res.direction.as_str(),
+        res.hits.len()
+    ));
+    for (i, h) in res.hits.iter().take(limit).enumerate() {
+        write_hit(out, i + 1, h);
+    }
+    if res.hits.len() > limit {
+        out.push_str(&format!("  … {} more\n", res.hits.len() - limit));
+    }
+    if res.direction == Direction::EnEs {
+        out.push_str(&format!(
+            "reverse (Spanish glosses): {} hit(s)\n",
+            res.reverse.len()
+        ));
+        for (i, r) in res.reverse.iter().take(limit).enumerate() {
+            let senses: Vec<String> = r.senses.iter().map(u32::to_string).collect();
+            out.push_str(&format!(
+                "  {:>2}. {}  [id {}] sense {}\n",
+                i + 1,
+                r.entry.heading(),
+                r.entry.id,
+                senses.join(", ")
+            ));
+        }
+    }
+}
+
+fn write_hit(out: &mut String, n: usize, h: &Hit) {
+    out.push_str(&format!(
+        "  {n:>2}. [{:<8}] {}  [id {}]",
+        h.tier.as_str(),
+        h.entry.heading(),
+        h.entry.id
+    ));
+    if h.tier == Tier::Form {
+        let via: Vec<String> = h
+            .forms
+            .iter()
+            .map(|f| {
+                let tags: Vec<String> = f.tag_sets.iter().map(|t| describe_tags(t)).collect();
+                format!("{} → {} ({})", f.form, h.entry.word, tags.join("; "))
+            })
+            .collect();
+        out.push_str(&format!("  {}", via.join("; ")));
+    }
+    if let Some(s) = &h.snippet {
+        out.push_str(&format!("  “{s}”"));
+    }
+    out.push('\n');
+}
+
+fn summary_json(s: &EntrySummary) -> Value {
+    json!({
+        "id": s.id.0, "lang": s.lang.as_str(), "word": s.word, "pos": s.pos,
+        "etym_no": s.etym_no, "n_senses": s.n_senses,
+    })
+}
+
+fn hit_json(h: &Hit) -> Value {
+    json!({
+        "tier": h.tier.as_str(),
+        "entry": summary_json(&h.entry),
+        "forms": h.forms.iter().map(|f| json!({
+            "form": f.form, "tag_sets": f.tag_sets, "label": f.label(),
+        })).collect::<Vec<_>>(),
+        "snippet": h.snippet,
+    })
+}
+
+fn reverse_json(r: &ReverseHit) -> Value {
+    json!({ "entry": summary_json(&r.entry), "senses": r.senses })
+}
+
+fn completion_json(c: &Completion) -> Value {
+    json!({ "word": c.word, "form": c.form })
+}
+
+fn entry_json(e: &Entry) -> Value {
+    let tr = |t: &dict_core::Translation| json!({"term": t.term, "lang": t.lang.as_str(), "tags": t.tags, "label": t.label});
+    let rel = |r: &dict_core::Relation| json!({"term": r.term, "label": r.label, "source": r.source.as_str()});
+    json!({
+        "entry": summary_json(&e.summary),
+        "ipa": e.ipa,
+        "senses": e.senses.iter().map(|s| json!({
+            "number": s.number,
+            "gloss": s.gloss,
+            "tags": s.tags,
+            "examples": s.examples.iter().map(|x| json!({"text": x.text, "translation": x.translation})).collect::<Vec<_>>(),
+            "translations": s.translations.iter().map(tr).collect::<Vec<_>>(),
+            "gloss_terms": s.gloss_terms,
+            "synonyms": s.synonyms.iter().map(rel).collect::<Vec<_>>(),
+            "antonyms": s.antonyms.iter().map(rel).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+        "unmatched_translations": e.unmatched_translations.iter().map(|g| json!({
+            "label": g.label, "translations": g.translations.iter().map(tr).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+        "relation_groups": e.relation_groups.iter().map(|g| json!({
+            "source": g.source.as_str(), "label": g.label, "synonyms": g.synonyms, "antonyms": g.antonyms,
+        })).collect::<Vec<_>>(),
+        "inflections": e.inflections.iter().map(|i| json!({
+            "tags": i.tags, "label": i.label, "forms": i.forms,
+        })).collect::<Vec<_>>(),
+    })
 }

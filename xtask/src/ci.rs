@@ -95,7 +95,7 @@ pub fn run(root: &Path) -> Result<()> {
 
     eprintln!();
     eprintln!(
-        "==> [0/{total}] offline guarantee (no networking crates in app, dict-cli, dict-core)"
+        "==> [0/{total}] offline guarantee (no networking crates in app, dict-cli, dict-core, importer)"
     );
     let t = Instant::now();
     check_offline(&cargo, root)?;

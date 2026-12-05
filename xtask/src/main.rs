@@ -1,5 +1,6 @@
-//! Dev tasks: `cargo xtask ci`, `cargo xtask fetch`.
+//! Dev tasks: `cargo xtask ci`, `cargo xtask fetch`, `cargo xtask bench`.
 
+mod bench;
 mod ci;
 mod fetch;
 mod filter;
@@ -27,6 +28,8 @@ enum Command {
     Fetch(fetch::FetchArgs),
     /// Generate fixture data (a fake `data/raw/`) for importer tests.
     GenFixtures(gen_fixtures::GenFixturesArgs),
+    /// Run the lookup and autocomplete benchmark against a full dict.db (release builds only).
+    Bench(bench::BenchArgs),
 }
 
 /// The workspace root, derived from this crate's manifest dir (not the cwd).
@@ -45,6 +48,7 @@ fn run() -> Result<()> {
         Command::Ci => ci::run(&root),
         Command::Fetch(args) => fetch::run(&root, &args),
         Command::GenFixtures(args) => gen_fixtures::run(&args),
+        Command::Bench(args) => bench::run(&root, &args),
     }
 }
 

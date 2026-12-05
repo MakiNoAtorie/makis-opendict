@@ -67,11 +67,13 @@ pub fn sample_conn(conn: &Connection, word: &str, lang: &str) -> Result<String, 
 
     // Lemmas of `word` as a form, grouped by lemma entry, each with the form's tags.
     let mut st = conn.prepare(
-        "SELECT e.id, e.word, e.pos, e.etym_no, f.tags FROM forms f JOIN entries e ON e.id = f.entry_id
-         WHERE f.form = ?1 AND e.lang = ?2 ORDER BY e.id, f.tags",
+        "SELECT e.id, e.word, e.pos, e.etym_no, f.tags FROM forms_flat f
+           JOIN entries e ON e.id = f.entry_id
+         WHERE f.form_fold = ?3 AND f.form = ?1 AND e.lang = ?2 ORDER BY e.id, f.tags",
     )?;
     let mut lemmas: BTreeMap<i64, (String, String, i64, Vec<String>)> = BTreeMap::new();
-    for row in st.query_map([word, lang], |r| {
+    let word_fold = dict_core::fold(word);
+    for row in st.query_map([word, lang, &word_fold], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, String>(1)?,
@@ -282,7 +284,7 @@ fn write_oewn(conn: &Connection, entry_id: i64, out: &mut String) -> Result<(), 
 fn write_forms(conn: &Connection, entry_id: i64, out: &mut String) -> Result<(), Error> {
     let mut st = conn.prepare(
         "SELECT coalesce(tags, '-'), group_concat(form, ', ') FROM
-           (SELECT DISTINCT tags, form FROM forms WHERE entry_id = ?1 ORDER BY tags, form)
+           (SELECT DISTINCT tags, form FROM forms_flat WHERE entry_id = ?1 ORDER BY tags, form)
          GROUP BY tags ORDER BY tags",
     )?;
     let groups: Vec<(String, String)> = st
@@ -290,7 +292,7 @@ fn write_forms(conn: &Connection, entry_id: i64, out: &mut String) -> Result<(),
         .collect::<Result<_, _>>()?;
     let n_rows: Option<i64> = conn
         .query_row(
-            "SELECT count(*) FROM forms WHERE entry_id = ?1",
+            "SELECT count(*) FROM forms_flat WHERE entry_id = ?1",
             params![entry_id],
             |r| r.get(0),
         )
