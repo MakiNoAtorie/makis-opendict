@@ -8,22 +8,32 @@
 //! - `OPENDICT_USER_DB`: where history and favorites are kept (default: `user.db` in the
 //!   platform data dir; see `dict_core::user_db_path`).
 //! - `OPENDICT_FONT=dejavu|fixedsys|unifont|cozette|iosevka`: overrides the persisted font.
+//! - `OPENDICT_STATE_DIR=<dir>`: keep eframe's state (settings, window geometry, egui
+//!   memory) in `<dir>/app.ron` instead of the platform data dir; `none` or empty: keep no
+//!   state (nothing read or written). For scripted runs, screenshots and reviews.
 //! - `OPENDICT_BENCH=1`: bench mode for `cargo xtask gui-bench` (prints `first-frame`, starts
-//!   from default settings, does not persist anything, uses an in-memory `user.db`);
-//!   `OPENDICT_BENCH_QUERY=<word>` looks the word up and shows its first entry before that
-//!   first frame, in the direction `OPENDICT_BENCH_DIR=es-en|en-es|syn` (default ES→EN).
+//!   from default settings, never reads or writes the real state — persistence is off unless
+//!   `OPENDICT_STATE_DIR` names a scratch dir, and even then nothing is saved — uses an
+//!   in-memory `user.db`, registers no global hotkey); `OPENDICT_BENCH_QUERY=<word>` looks
+//!   the word up and shows its first entry before that first frame, in the direction
+//!   `OPENDICT_BENCH_DIR=es-en|en-es|syn` (default ES→EN). For screenshots,
+//!   `OPENDICT_BENCH_SCREEN=settings|about` opens that screen and
+//!   `OPENDICT_BENCH_THEME=light|dark` fixes the theme.
 
 // Release builds on Windows are GUI-subsystem programs: no console window next to the app.
 // (Piped stdout, as `cargo xtask gui-bench` uses, still works.)
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod about;
 mod app;
 mod entry_view;
 mod fonts;
 mod hotkey;
+mod keys;
 mod lists;
 mod missing_db;
 mod nav;
+mod prefs;
 mod search;
 mod settings;
 #[cfg(test)]
@@ -54,6 +64,9 @@ fn main() -> eframe::Result {
     let font_override = std::env::var("OPENDICT_FONT")
         .ok()
         .filter(|f| !f.is_empty());
+    let state =
+        settings::StateDir::from_env(std::env::var_os("OPENDICT_STATE_DIR"), bench.is_some());
+    let persist = state.persists() && bench.is_none();
     let viewport = egui::ViewportBuilder::default()
         .with_title("makis-opendict")
         .with_inner_size([900.0, 600.0])
@@ -69,7 +82,8 @@ fn main() -> eframe::Result {
         depth_buffer: 0,
         stencil_buffer: 0,
         // A bench run must measure the default window size, not a persisted one.
-        persist_window: bench.is_none(),
+        persist_window: persist,
+        persistence_path: state.persistence_path(),
         ..Default::default()
     };
     eframe::run_native(
@@ -81,6 +95,7 @@ fn main() -> eframe::Result {
                 db_flag.as_deref(),
                 bench,
                 font_override,
+                persist,
             )))
         }),
     )

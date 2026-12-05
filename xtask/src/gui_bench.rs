@@ -15,6 +15,9 @@
 //! - `idle_memory_mb`: macOS `footprint` phys_footprint of the process `--idle-secs` (10) after
 //!   spawn. Target < 120 MB (SPEC: GPU driver memory included). On Windows the private working set is measured by hand for now.
 //!
+//! Runs never touch the user's state: bench mode starts from defaults, saves nothing, uses an
+//! in-memory `user.db`, and `OPENDICT_STATE_DIR` points at `target/gui-bench-state`.
+//!
 //! Failure invariants: the child is always killed and reaped (a guard does it on every exit
 //! path, including errors and timeouts); CSV rows are written only once every measurement
 //! succeeded, in one append.
@@ -86,6 +89,10 @@ struct Run {
 struct Setup<'a> {
     db: Option<&'a Path>,
     query: Option<&'a str>,
+    /// `OPENDICT_STATE_DIR`: a scratch dir, so a run can never touch the user's eframe state
+    /// (bench mode already keeps none; this is belt and braces). `user.db` is in-memory in
+    /// bench mode.
+    state_dir: &'a Path,
 }
 
 fn one_run(bin: &Path, font: &str, setup: &Setup<'_>, idle: Duration) -> Result<Run> {
@@ -98,6 +105,7 @@ fn one_run(bin: &Path, font: &str, setup: &Setup<'_>, idle: Duration) -> Result<
         cmd.env("OPENDICT_BENCH_QUERY", q);
     }
     cmd.env("OPENDICT_BENCH", "1")
+        .env("OPENDICT_STATE_DIR", setup.state_dir)
         .env("OPENDICT_FONT", font)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -235,9 +243,11 @@ pub fn run(root: &Path, args: &GuiBenchArgs) -> Result<()> {
         .query
         .clone()
         .or_else(|| db.as_ref().map(|_| "casa".to_owned()));
+    let state_dir = root.join("target").join("gui-bench-state");
     let setup = Setup {
         db: db.as_deref(),
         query: query.as_deref(),
+        state_dir: &state_dir,
     };
 
     let mut results = Vec::new();

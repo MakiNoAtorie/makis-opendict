@@ -2,8 +2,9 @@
 //! near-black/amber dark theme as egui [`Visuals`]. No hue in 180°–260° anywhere (every blue
 //! egui default is overridden), hard 1 px borders, no shadows, corner radius ≤ 2.
 //!
-//! The theme follows the OS for now (egui's `ThemePreference::System`); a theme switch is
-//! checkpoint 6.
+//! The theme follows the OS by default ([`ThemeChoice::System`], egui's
+//! `ThemePreference::System`, updated live by eframe); Settings can fix it to Light or Dark.
+//! New UI draws only with colors from these visuals, so `no_blue_anywhere` covers it.
 
 use eframe::egui::{
     self, Color32, CornerRadius, Shadow, Stroke, Theme, ThemePreference, Visuals,
@@ -134,11 +135,57 @@ pub fn visuals(p: &Palette, dark: bool) -> Visuals {
     v
 }
 
-/// Installs both themes and makes egui follow the OS theme.
-pub fn install(ctx: &egui::Context) {
+/// The theme setting (Settings screen): follow the OS (default), or a fixed theme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemeChoice {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeChoice {
+    pub const ALL: [ThemeChoice; 3] = [ThemeChoice::System, ThemeChoice::Light, ThemeChoice::Dark];
+
+    /// The persisted form.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ThemeChoice::System => "system",
+            ThemeChoice::Light => "light",
+            ThemeChoice::Dark => "dark",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemeChoice::System => "Follow the system",
+            ThemeChoice::Light => "Light",
+            ThemeChoice::Dark => "Dark",
+        }
+    }
+
+    /// egui's preference: `System` follows the OS live (eframe reports theme changes).
+    pub fn preference(self) -> ThemePreference {
+        match self {
+            ThemeChoice::System => ThemePreference::System,
+            ThemeChoice::Light => ThemePreference::Light,
+            ThemeChoice::Dark => ThemePreference::Dark,
+        }
+    }
+}
+
+impl std::str::FromStr for ThemeChoice {
+    type Err = ();
+    fn from_str(s: &str) -> Result<Self, ()> {
+        Self::ALL.into_iter().find(|t| t.as_str() == s).ok_or(())
+    }
+}
+
+/// Installs both themes and applies `choice` (by default egui follows the OS theme).
+pub fn install(ctx: &egui::Context, choice: ThemeChoice) {
     ctx.set_visuals_of(Theme::Light, visuals(&LIGHT, false));
     ctx.set_visuals_of(Theme::Dark, visuals(&DARK, true));
-    ctx.set_theme(ThemePreference::System);
+    ctx.set_theme(choice.preference());
 }
 
 #[cfg(test)]
@@ -255,6 +302,21 @@ mod tests {
             }
             assert!(v.window_corner_radius.nw <= 2 && v.menu_corner_radius.nw <= 2);
         }
+    }
+
+    #[test]
+    fn theme_choice_round_trips() {
+        for t in ThemeChoice::ALL {
+            assert_eq!(t.as_str().parse::<ThemeChoice>(), Ok(t));
+        }
+        assert!("plaid".parse::<ThemeChoice>().is_err());
+        assert_eq!(ThemeChoice::default().preference(), ThemePreference::System);
+        // A fixed choice is applied to the context.
+        let ctx = egui::Context::default();
+        install(&ctx, ThemeChoice::Dark);
+        assert_eq!(ctx.theme(), Theme::Dark);
+        install(&ctx, ThemeChoice::Light);
+        assert_eq!(ctx.theme(), Theme::Light);
     }
 
     #[test]

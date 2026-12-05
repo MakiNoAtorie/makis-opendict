@@ -859,7 +859,8 @@ mod tests {
 
     fn test_ctx() -> egui::Context {
         let ctx = egui::Context::default();
-        crate::fonts::install(&ctx, &crate::fonts::FONTS[0]);
+        let f = &crate::fonts::FONTS[0];
+        crate::fonts::install(&ctx, f, f.sizes(crate::fonts::DEFAULT_TEXT_SIZE, 1.0));
         ctx
     }
 
@@ -909,7 +910,8 @@ mod tests {
         assert!(view.heights.iter().all(Option::is_some));
         let before = view.heights[1].unwrap();
         // A pixel font at its grid size: another row height and char width.
-        crate::fonts::install(&ctx, crate::fonts::by_key("cozette"));
+        let f = crate::fonts::by_key("cozette");
+        crate::fonts::install(&ctx, f, f.sizes(crate::fonts::DEFAULT_TEXT_SIZE, 1.0));
         for _ in 0..2 {
             pass(&ctx, |ui| {
                 view.show(ui);

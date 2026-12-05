@@ -49,4 +49,9 @@ pub enum Error {
         found: i64,
         known: i64,
     },
+
+    /// The file at the `user.db` path is an SQLite DB that this program did not create (it has
+    /// tables but `PRAGMA user_version` 0). It is left untouched.
+    #[error("{} is not a user database ({reason}); it was not modified", path.display())]
+    NotAUserDb { path: PathBuf, reason: String },
 }

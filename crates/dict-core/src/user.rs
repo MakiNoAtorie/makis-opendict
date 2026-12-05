@@ -134,6 +134,7 @@ impl UserDb {
                 known: USER_SCHEMA_VERSION,
             });
         }
+        refuse_foreign_db(&conn, path, found)?;
         // Returns the resulting mode as a row; `DELETE` is also SQLite's default.
         let _: String = conn.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))?;
         migrate(&mut conn, path)?;
@@ -319,6 +320,27 @@ fn user_version(conn: &Connection) -> Result<i64, Error> {
     Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
 }
 
+/// Refuses a file that has `user_version` 0 but already holds tables: it is some other
+/// application's SQLite DB, and migrating it in place would write into it. A 0-byte or fresh
+/// file has no tables. Reads only.
+fn refuse_foreign_db(conn: &Connection, path: &Path, found: i64) -> Result<(), Error> {
+    if found != 0 {
+        return Ok(());
+    }
+    let has_tables: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_tables {
+        return Err(Error::NotAUserDb {
+            path: path.to_owned(),
+            reason: "it already contains tables that belong to something else".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 /// Runs the migration steps from the current `user_version` up to [`USER_SCHEMA_VERSION`],
 /// each step in its own transaction together with its version bump.
 fn migrate(conn: &mut Connection, path: &Path) -> Result<(), Error> {
@@ -336,6 +358,7 @@ fn migrate(conn: &mut Connection, path: &Path) -> Result<(), Error> {
         if found == USER_SCHEMA_VERSION {
             return Ok(());
         }
+        refuse_foreign_db(&tx, path, found)?;
         tx.execute_batch(MIGRATIONS[found as usize])?;
         // `PRAGMA` cannot take bound parameters; the number is ours.
         tx.execute_batch(&format!("PRAGMA user_version = {}", found + 1))?;
@@ -468,6 +491,33 @@ mod tests {
         assert_eq!(user_version(&db.conn).unwrap(), 1);
         assert_eq!(count(&db, "history"), 0);
         assert_eq!(count(&db, "favorites"), 0);
+    }
+
+    #[test]
+    fn unrelated_tables_at_version_zero_are_refused_and_untouched() {
+        let s = Scratch::new("foreign");
+        let path = s.file("user.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch("CREATE TABLE notes(x); INSERT INTO notes VALUES (1);")
+                .unwrap();
+        }
+        let before = std::fs::read(&path).unwrap();
+        match UserDb::open(&path) {
+            Err(e @ Error::NotAUserDb { .. }) => {
+                assert!(e.to_string().contains("not a user database"), "{e}");
+            }
+            other => panic!("expected NotAUserDb, got {:?}", other.err()),
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!s.file("user.db-journal").exists());
+    }
+
+    #[test]
+    fn fresh_path_migrates() {
+        let s = Scratch::new("fresh");
+        let db = UserDb::open(s.file("sub/user.db")).unwrap();
+        assert_eq!(user_version(&db.conn).unwrap(), 1);
     }
 
     #[test]

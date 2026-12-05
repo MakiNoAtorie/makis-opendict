@@ -215,7 +215,7 @@ favorites(lang TEXT, word TEXT, pos TEXT, added_ts INTEGER, PRIMARY KEY(lang, wo
    - Light and dark themes that follow the OS by default.
    - The About & Licenses screen, which includes the license of every bundled font.
    - A font picker, offering the bundled fonts listed under "retro look".
-   - *Carried over from the CP4 review:*
+   - *Carried over from the CP4 review (done in CP6, except shipping the license files, which moved to Packaging):*
      - Text size: turn off egui's built-in `zoom_with_keyboard`, which scales by any factor and may persist it. Handle Ctrl/Cmd +/− in the app, so pixel fonts keep their grid steps.
      - Pixel fonts on Windows at 125 % scaling: 16 pt becomes 20 px. The grid rule must work in physical pixels, using `pixels_per_point`.
      - Ship the font license texts. OFL and MIT require it: show them in About and put the files in the zip or bundle.
@@ -256,6 +256,10 @@ All targets are measured on a reference machine, which is recorded in the CSV (e
 - macOS: an `.app` bundle, ad-hoc signed. Notarization is out of scope for v0.
 - Windows: a portable `.zip` containing `app.exe`. An MSI installer is out of scope for v0.
 - `dict.db` is distributed as a separate download next to the app, not embedded in the binary.
+- *Carried over from the CP6 review (do these when packaging is built):*
+  - Put the font license files (`crates/app/assets/fonts/licenses/`, `FONTS.md`) into the `.app` and the zip.
+  - Generate the third-party crate notices with `cargo-about`, and list them on the About screen (see "Licensing of the stack").
+  - macOS App Translocation: a quarantined `.app` run from where it was downloaded runs from a random read-only path, so "the folder that contains the .app" won't find `dict.db`. Document "move the app before first launch", or detect translocation and say so on the missing-DB screen.
 
 ## Later (not v0)
 - Tatoeba example sentences (CC-BY 2.0 FR)

@@ -20,6 +20,6 @@ name = "Open English WordNet 2025"
 url = "https://github.com/globalwordnet/english-wordnet/releases/download/2025-edition/english-wordnet-2025.xml.gz"
 file = "english-wordnet-2025.xml.gz"
 license = "CC-BY 4.0"
-homepage = "https://en-word.net/"
+homepage = "https://github.com/globalwordnet/english-wordnet"
 attribution = "Open English WordNet contributors (globalwordnet/english-wordnet)"
 used_for = ["en-synonyms"]

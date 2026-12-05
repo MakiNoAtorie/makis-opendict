@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 dict-core = { workspace = true }
 eframe = { workspace = true }
+global-hotkey = { workspace = true }
 serde = { workspace = true }
 
 [dev-dependencies]

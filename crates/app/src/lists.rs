@@ -6,6 +6,7 @@
 use dict_core::{Dict, Direction, EntryId, Favorite, HistoryItem, Lang, WordKey};
 use eframe::egui::{self, RichText, Sense, Ui, UiBuilder, WidgetInfo, accesskit};
 
+use crate::search::ListScroll;
 use crate::user::resolve;
 
 /// The tabs of the left panel.
@@ -98,14 +99,31 @@ impl ListItem {
     }
 }
 
+/// The keyboard selection of a History/Favorites list (↑/↓ move it, Enter opens it).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ListSel {
+    pub selected: Option<usize>,
+    scroll: ListScroll,
+}
+
+impl ListSel {
+    /// Moves the selection `by` items of `n` and scrolls it into view.
+    pub fn step(&mut self, n: usize, by: i32) {
+        self.selected = crate::keys::step(self.selected, n, by);
+        self.scroll.request();
+    }
+}
+
 /// A virtualized list of items, labelled `label` for accessibility. Returns the index of
-/// the clicked item (only items that resolve to an entry can be clicked).
+/// the clicked item (only items that resolve to an entry can be clicked), which also becomes
+/// the selection.
 pub fn show(
     ui: &mut Ui,
     label: &str,
     items: &mut [ListItem],
     dict: &Dict,
     empty: &str,
+    sel: &mut ListSel,
 ) -> Option<usize> {
     if items.is_empty() {
         ui.weak(empty);
@@ -114,31 +132,39 @@ pub fn show(
     let row_h = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
     let mut clicked = None;
     let n = items.len();
+    let selected = sel.selected.filter(|&s| s < n);
     ui.scope_builder(
         UiBuilder::new()
             .accessibility_label(label)
             .accessibility_role(accesskit::Role::List),
         |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            egui::ScrollArea::vertical()
+            let area = egui::ScrollArea::vertical()
                 .id_salt(label)
-                .auto_shrink([false, false])
-                .show_rows(ui, row_h, n, |ui, range| {
-                    for i in range {
-                        let item = &mut items[i];
-                        let present = item.target(dict).is_some();
-                        if row_ui(ui, item, i, present, row_h) {
-                            clicked = Some(i);
+                .auto_shrink([false, false]);
+            let out =
+                sel.scroll
+                    .area(area, selected, row_h)
+                    .show_rows(ui, row_h, n, |ui, range| {
+                        for i in range {
+                            let item = &mut items[i];
+                            let present = item.target(dict).is_some();
+                            if row_ui(ui, item, i, present, selected == Some(i), row_h) {
+                                clicked = Some(i);
+                            }
                         }
-                    }
-                });
+                    });
+            sel.scroll.record(&out);
         },
     );
+    if clicked.is_some() {
+        sel.selected = clicked;
+    }
     clicked
 }
 
 /// One row; returns true if it was clicked.
-fn row_ui(ui: &mut Ui, item: &ListItem, i: usize, present: bool, h: f32) -> bool {
+fn row_ui(ui: &mut Ui, item: &ListItem, i: usize, present: bool, selected: bool, h: f32) -> bool {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), Sense::hover());
     let id = ui.scope_id().with(("item", i));
     let sense = if present {
@@ -148,7 +174,9 @@ fn row_ui(ui: &mut Ui, item: &ListItem, i: usize, present: bool, h: f32) -> bool
     };
     let resp = ui.interact(rect, id, sense);
     let v = ui.visuals();
-    if present && resp.hovered() {
+    if selected {
+        ui.painter().rect_filled(rect, 0.0, v.selection.bg_fill);
+    } else if present && resp.hovered() {
         ui.painter()
             .rect_filled(rect, 0.0, v.widgets.hovered.bg_fill);
     }
@@ -176,7 +204,7 @@ fn row_ui(ui: &mut Ui, item: &ListItem, i: usize, present: bool, h: f32) -> bool
     } else {
         format!("{} (not in this dictionary)", item.text)
     };
-    resp.widget_info(|| WidgetInfo::labeled(accesskit::Role::ListItem, present, &a11y));
+    resp.widget_info(|| WidgetInfo::selected(accesskit::Role::ListItem, present, selected, &a11y));
     if !present {
         resp.on_hover_text("not in this dictionary");
         return false;
@@ -321,7 +349,7 @@ mod click {
     use dict_core::{Direction, WordKey};
     use eframe::egui::vec2;
 
-    use super::{ListItem, show};
+    use super::{ListItem, ListSel, show};
     use crate::test_db::{click_at, fixture_dict};
 
     #[test]
@@ -334,9 +362,16 @@ mod click {
             added_ts: 0,
         })];
         // 10 px in: on the first letters of the row text.
+        let mut sel = ListSel::default();
         let clicked = click_at(vec2(10.0, 10.0), |ui| {
-            show(ui, "Favorites", &mut items, &dict, "none")
+            show(ui, "Favorites", &mut items, &dict, "none", &mut sel)
         });
         assert_eq!(clicked, Some(0));
+        assert_eq!(sel.selected, Some(0), "a click also selects");
+        sel.step(items.len(), 1);
+        assert_eq!(sel.selected, Some(0));
+        sel.selected = None;
+        sel.step(items.len(), -1);
+        assert_eq!(sel.selected, Some(0));
     }
 }

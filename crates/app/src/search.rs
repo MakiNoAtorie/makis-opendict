@@ -92,6 +92,50 @@ pub struct Search {
     pub error: Option<String>,
     /// The (query, direction) that [`Self::rows`] belong to.
     computed: Option<(String, Direction)>,
+    /// Keeps the selected row in view after ↑/↓.
+    scroll: ListScroll,
+}
+
+/// Keeps a virtualized list's selected row in view after ↑/↓: remembers the scroll offset
+/// and viewport height of the last frame, and scrolls only if the row is not fully visible.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ListScroll {
+    offset: f32,
+    view: f32,
+    pending: bool,
+}
+
+impl ListScroll {
+    /// The next [`Self::area`] brings the selected row into view.
+    pub fn request(&mut self) {
+        self.pending = true;
+    }
+
+    /// `area`, scrolled so that row `selected` (rows of height `row_h`, no spacing) is
+    /// visible, if that was requested.
+    pub fn area(
+        &mut self,
+        area: egui::ScrollArea,
+        selected: Option<usize>,
+        row_h: f32,
+    ) -> egui::ScrollArea {
+        if std::mem::take(&mut self.pending)
+            && self.view > 0.0
+            && let Some(i) = selected
+        {
+            let top = i as f32 * row_h;
+            if let Some(o) = crate::keys::scroll_into_view(self.offset, self.view, top, top + row_h)
+            {
+                return area.vertical_scroll_offset(o);
+            }
+        }
+        area
+    }
+
+    pub fn record<R>(&mut self, out: &egui::scroll_area::ScrollAreaOutput<R>) {
+        self.offset = out.state.clamped_offset().y;
+        self.view = out.inner_rect.height();
+    }
 }
 
 impl Search {
@@ -136,6 +180,24 @@ impl Search {
         self.selected = self.rows.iter().position(|r| matches!(r, Row::Entry(_)));
     }
 
+    /// Moves the selection `by` hits (↑/↓), skipping the reverse-hits caption, and scrolls
+    /// it into view. Returns whether the selection changed.
+    pub fn move_selection(&mut self, by: i32) -> bool {
+        let hits: Vec<usize> = (0..self.rows.len())
+            .filter(|&i| matches!(self.rows[i], Row::Entry(_)))
+            .collect();
+        let at = self
+            .selected
+            .and_then(|s| hits.iter().position(|&i| i == s));
+        let Some(next) = crate::keys::step(at, hits.len(), by).map(|p| hits[p]) else {
+            return false;
+        };
+        self.scroll.request();
+        let changed = self.selected != Some(next);
+        self.selected = Some(next);
+        changed
+    }
+
     /// Selects the first row of entry `id` (a primary hit before a reverse one). Returns
     /// false, and clears the selection, if no row has it.
     pub fn select_id(&mut self, id: EntryId) -> bool {
@@ -178,27 +240,33 @@ impl Search {
         let mut clicked = None;
         let n = self.rows.len();
         let selected = self.selected;
+        let mut scroll = self.scroll;
         ui.scope_builder(
             UiBuilder::new()
                 .accessibility_label("Results")
                 .accessibility_role(accesskit::Role::List),
             |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                egui::ScrollArea::vertical()
+                let area = egui::ScrollArea::vertical()
                     .id_salt("results")
-                    .auto_shrink([false, false])
-                    .show_rows(ui, row_h, n, |ui, range| {
-                        self.load_snippets(dict, range.clone());
-                        for i in range {
-                            if let Some(new) =
-                                row_ui(ui, &self.rows[i], i, selected == Some(i), row_h, pad)
-                            {
-                                clicked = Some(new);
+                    .auto_shrink([false, false]);
+                let out =
+                    scroll
+                        .area(area, selected, row_h)
+                        .show_rows(ui, row_h, n, |ui, range| {
+                            self.load_snippets(dict, range.clone());
+                            for i in range {
+                                if let Some(new) =
+                                    row_ui(ui, &self.rows[i], i, selected == Some(i), row_h, pad)
+                                {
+                                    clicked = Some(new);
+                                }
                             }
-                        }
-                    });
+                        });
+                scroll.record(&out);
             },
         );
+        self.scroll = scroll;
         if n == 0 && !self.query.trim().is_empty() {
             ui.weak("No results.");
         }
@@ -328,6 +396,23 @@ mod tests {
         };
         let rows = rows_of(&res);
         assert_eq!(rows.len(), 5);
+
+        // ↑/↓ skip the reverse-hits caption and stop at the ends.
+        let mut s = Search::new(Direction::EnEs);
+        s.rows = rows.clone();
+        s.select_first();
+        assert!(!s.move_selection(-1));
+        assert_eq!(s.selected, Some(0));
+        assert!(s.move_selection(2));
+        assert_eq!(s.selected, Some(2));
+        assert!(s.move_selection(1));
+        assert_eq!(s.selected, Some(4), "the caption (row 3) is skipped");
+        assert!(!s.move_selection(1));
+        assert!(s.move_selection(-1));
+        assert_eq!(s.selected, Some(2));
+        s.rows.clear();
+        s.selected = None;
+        assert!(!s.move_selection(1));
         let Row::Entry(r) = &rows[0] else { panic!() };
         assert_eq!(r.heading, "ir (verb)");
         assert_eq!(
