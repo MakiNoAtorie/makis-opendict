@@ -9,7 +9,7 @@ use clap::Args;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::manifest::{FileEntry, Manifest};
+use updater::{FileEntry, Manifest};
 
 /// The file name and source id used by `data/sources.toml` for the kaikki dump.
 const KAIKKI_FILE: &str = "kaikki-es-en.jsonl.gz";

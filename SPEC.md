@@ -259,9 +259,13 @@ All targets are measured on a reference machine, which is recorded in the CSV (e
 - *Carried over from the CP6 review (do these when packaging is built):*
   - Put the font license files (`crates/app/assets/fonts/licenses/`, `FONTS.md`) into the `.app` and the zip.
   - Generate the third-party crate notices with `cargo-about`, and list them on the About screen (see "Licensing of the stack").
+  - Third-party notices must include ring (Apache-2.0 AND ISC, both texts) and webpki-roots (CDLA-Permissive-2.0, which `cargo-about`'s accepted list must name).
   - macOS App Translocation: a quarantined `.app` run from where it was downloaded runs from a random read-only path, so "the folder that contains the .app" won't find `dict.db`. Document "move the app before first launch", or detect translocation and say so on the missing-DB screen.
 
 ## Later (not v0)
+- Update: a remaining-time estimate from the measured download rate. kaikki.org serves only about 5–8 Mbit/s, so a full update takes about an hour.
+- Update: remove leftovers of a killed update (filtered dump, `.part`, `dict.db.new.tmp`) at app start, not only when the next update starts.
+- Update: `rustls-platform-verifier` instead of the root store `webpki-roots` embeds at build time, so an old binary's certificates don't go stale.
 - Tatoeba example sentences (CC-BY 2.0 FR)
 - "Did you mean" suggestions for misspellings (trigram or edit-distance)
 - Spanish synonyms view (the data is already present in the ES entries)

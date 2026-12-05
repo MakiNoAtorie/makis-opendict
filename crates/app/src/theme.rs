@@ -189,7 +189,9 @@ pub fn install(ctx: &egui::Context, choice: ThemeChoice) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use eframe::egui::epaint::{ClippedShape, Shape};
+
     use super::*;
 
     /// Hue in degrees and chroma (max − min channel, 0–255) of an unmultiplied sRGB color.
@@ -254,21 +256,71 @@ mod tests {
                 "{name}: only {} colors found",
                 found.len()
             );
-            for (path, c) in found {
-                let color = Color32::from_rgba_premultiplied(c[0], c[1], c[2], c[3]);
-                let [r, g, b, a] = color.to_srgba_unmultiplied();
-                if a == 0 {
-                    continue;
-                }
-                let (hue, chroma) = hue_chroma([r, g, b]);
-                if chroma <= GREY_CHROMA {
-                    continue;
-                }
-                assert!(
-                    !(180.0..=260.0).contains(&hue),
-                    "{path} = {c:?} has hue {hue:.0}° (chroma {chroma})"
-                );
+            let found: Vec<(String, Color32)> = found
+                .into_iter()
+                .map(|(path, c)| {
+                    (
+                        path,
+                        Color32::from_rgba_premultiplied(c[0], c[1], c[2], c[3]),
+                    )
+                })
+                .collect();
+            assert_no_blue(&found, name);
+        }
+    }
+
+    /// Fails for any visible, non-grey color with a hue in 180°–260°. `label` names the
+    /// set in the failure message.
+    pub(crate) fn assert_no_blue(colors: &[(String, Color32)], label: &str) {
+        for (path, color) in colors {
+            let [r, g, b, a] = color.to_srgba_unmultiplied();
+            if a == 0 {
+                continue;
             }
+            let (hue, chroma) = hue_chroma([r, g, b]);
+            if chroma <= GREY_CHROMA {
+                continue;
+            }
+            assert!(
+                !(180.0..=260.0).contains(&hue),
+                "{label}: {path} = {color:?} has hue {hue:.0}° (chroma {chroma})"
+            );
+        }
+    }
+
+    /// The colors of painted shapes (fills, strokes, text), for checking what a piece of UI
+    /// really draws with [`assert_no_blue`].
+    pub(crate) fn shape_colors(shapes: &[ClippedShape], out: &mut Vec<(String, Color32)>) {
+        fn walk(s: &Shape, out: &mut Vec<(String, Color32)>) {
+            match s {
+                Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                Shape::Rect(r) => {
+                    out.push(("rect.fill".into(), r.fill));
+                    out.push(("rect.stroke".into(), r.stroke.color));
+                }
+                Shape::Circle(c) => {
+                    out.push(("circle.fill".into(), c.fill));
+                    out.push(("circle.stroke".into(), c.stroke.color));
+                }
+                Shape::LineSegment { stroke, .. } => out.push(("line".into(), stroke.color)),
+                Shape::Path(p) => out.push(("path.fill".into(), p.fill)),
+                Shape::Text(t) => {
+                    out.push(("text.fallback".into(), t.fallback_color));
+                    if let Some(c) = t.override_text_color {
+                        out.push(("text.override".into(), c));
+                    }
+                    for s in &t.galley.job.sections {
+                        out.push((format!("text {:?}", t.galley.job.text), s.format.color));
+                    }
+                }
+                Shape::Mesh(m) => {
+                    out.extend(m.vertices.iter().map(|v| ("mesh".to_owned(), v.color)));
+                }
+                _ => {}
+            }
+        }
+        for c in shapes {
+            walk(&c.shape, out);
         }
     }
 

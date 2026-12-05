@@ -10,11 +10,13 @@ publish.workspace = true
 dict-core = { workspace = true }
 eframe = { workspace = true }
 global-hotkey = { workspace = true }
+importer = { workspace = true }
 serde = { workspace = true }
+# The only networked crate (SPEC checkpoint 7, "Update database"). `cargo xtask ci` prunes it
+# from app's offline check; nothing else here may pull a network crate.
+updater = { workspace = true }
 
 [dev-dependencies]
-# The root has no workspace entry for `importer` (as in dict-cli).
-importer = { path = "../importer" }
 fixtures = { workspace = true }
 serde_json = { workspace = true }
 

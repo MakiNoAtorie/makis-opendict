@@ -14,6 +14,8 @@
 //! # Failure invariants
 //! - On any error or cancel, `staging`, `<staging>.tmp` and every file this run created in
 //!   `work_dir` are removed. The live `dict.db` is untouched.
+//! - Leftovers of an earlier run that was killed (`staging`, `<staging>.tmp`, the `.part`
+//!   files, downloads and `manifest.toml` in `work_dir`) are removed at the start.
 //! - Cancel is polled at least every ~64 KiB of download and at every importer progress call;
 //!   a cancelled run returns [`Error::Cancelled`] promptly (within about a second).
 //! - A truncated download (connection closed early, Content-Length mismatch, gzip without its
@@ -21,8 +23,18 @@
 //! - Peak memory: download and filter stream in constant memory; the import is the peak
 //!   (SPEC: under 1 GB for the whole process).
 
+mod download;
+mod filter;
+mod manifest;
+
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub use download::{DownloadProgress, fetch_source};
+pub use filter::FilterStats;
+pub use manifest::{FileEntry, Manifest};
 
 /// `data/sources.toml`, embedded so the app can update without the repo.
 pub const SOURCES_TOML: &str = include_str!("../../../data/sources.toml");
@@ -57,13 +69,12 @@ pub struct Source {
 impl Sources {
     /// Parses `sources.toml` text (unknown fields and unknown filters are errors).
     pub fn parse(text: &str) -> Result<Sources, Error> {
-        let _ = text;
-        todo!()
+        manifest::parse_sources(text)
     }
 
     /// The embedded [`SOURCES_TOML`].
     pub fn embedded() -> Sources {
-        todo!()
+        Sources::parse(SOURCES_TOML).expect("embedded data/sources.toml is valid")
     }
 }
 
@@ -106,8 +117,11 @@ impl UpdateOptions {
     /// The standard layout inside a data dir: `work_dir = <dir>/update-work`,
     /// `staging = <dir>/dict.db.new`.
     pub fn in_data_dir(data_dir: &Path, sources: Sources) -> UpdateOptions {
-        let _ = (data_dir, sources);
-        todo!()
+        UpdateOptions {
+            sources,
+            work_dir: data_dir.join("update-work"),
+            staging: data_dir.join("dict.db.new"),
+        }
     }
 }
 
@@ -126,17 +140,258 @@ pub fn build_update(
     progress: &mut dyn FnMut(Progress),
     cancel: &AtomicBool,
 ) -> Result<UpdateOutcome, Error> {
-    let _ = (opts, progress, cancel);
-    todo!()
+    let work = &opts.work_dir;
+    let manifest_path = work.join("manifest.toml");
+    // Armed from the start: whatever this run creates goes again on any early return.
+    let mut guard = Cleanup {
+        staging: Some(opts.staging.clone()),
+        staging_tmp: importer::tmp_path(&opts.staging),
+        work_files: vec![manifest_path.clone(), Manifest::tmp_path(&manifest_path)],
+        work_dir: work.clone(),
+    };
+    for s in &opts.sources.sources {
+        guard.work_files.push(work.join(&s.file));
+        guard.work_files.push(work.join(format!("{}.part", s.file)));
+    }
+    // Leftovers of a killed run (the app quit while a long SQLite statement ran, a crash, a
+    // power cut): a stale staging DB, `.part` files, a complete download, a manifest. Every
+    // one of them would be overwritten anyway; removing them first frees the disk space and
+    // makes sure nothing of an older run can end up in this one.
+    guard.remove_files(true);
+    fs::create_dir_all(work).map_err(|e| Error::io(work, e))?;
+
+    let mut bar = Bar::new(&opts.sources);
+    let count = opts.sources.sources.len();
+    let mut entries = Vec::with_capacity(count);
+    for (index, source) in opts.sources.sources.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        let entry = fetch_source(
+            source,
+            None,
+            work,
+            &mut |p| {
+                let fraction = bar.download(index, &p);
+                progress(Progress {
+                    stage: Stage::Download {
+                        source_id: source.id.clone(),
+                        index,
+                        count,
+                        bytes_done: p.bytes_done,
+                        bytes_total: p.bytes_total,
+                    },
+                    fraction,
+                });
+            },
+            cancel,
+            || Ok(()),
+        )?;
+        bar.finished(index, entry.upstream_bytes);
+        entries.push(entry);
+    }
+    Manifest { files: entries }.save(&manifest_path)?;
+
+    let import_opts = importer::ImportOptions {
+        data_dir: work.clone(),
+        out: opts.staging.clone(),
+    };
+    let import_stats = importer::import(
+        &import_opts,
+        &mut |p| {
+            let fraction = bar.import(&p);
+            progress(Progress {
+                stage: Stage::Import(p),
+                fraction,
+            });
+        },
+        cancel,
+    )
+    .map_err(|e| match e {
+        importer::Error::Cancelled => Error::Cancelled,
+        e => Error::Import(e),
+    })?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled);
+    }
+
+    progress(Progress {
+        stage: Stage::Cleanup,
+        fraction: 1.0,
+    });
+    // Keep the finished DB; the downloads and the manifest go when the guard drops.
+    guard.staging = None;
+    drop(guard);
+    Ok(UpdateOutcome {
+        staging: opts.staging.clone(),
+        import_stats,
+    })
 }
+
+/// Removes what [`build_update`] created. `staging` (and its `.tmp`) only while armed, i.e. on
+/// error or cancel; the work files always; the work dir if it ended up empty.
+struct Cleanup {
+    staging: Option<PathBuf>,
+    staging_tmp: PathBuf,
+    work_files: Vec<PathBuf>,
+    work_dir: PathBuf,
+}
+
+impl Cleanup {
+    /// Removes the work files, and with `staging` also the staging DB and its `.tmp`.
+    fn remove_files(&self, staging: bool) {
+        if staging && let Some(path) = &self.staging {
+            let _ = fs::remove_file(path);
+            let _ = fs::remove_file(&self.staging_tmp);
+        }
+        for f in &self.work_files {
+            let _ = fs::remove_file(f);
+        }
+    }
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        self.remove_files(true);
+        // Fails (and is meant to) if anything else lives there.
+        let _ = fs::remove_dir(&self.work_dir);
+    }
+}
+
+/// Share of the progress bar for the download stage; the import gets the rest. Measured on an
+/// M4 (checkpoint 7 review): the import of the filtered dump takes ~21 s, while download plus
+/// the streaming filter takes minutes even on a fast line (kaikki.org served ~1 MB/s).
+const DOWNLOAD_SHARE: f32 = 0.9;
+
+/// Computes [`Progress::fraction`]. The download part is weighted by bytes: each source counts
+/// with its Content-Length once known, before that with a guess (filtered sources are the big
+/// dumps, the others small). The import part follows the importer's phases. Never goes back.
+struct Bar {
+    expected: Vec<u64>,
+    done: Vec<u64>,
+    last: f32,
+}
+
+impl Bar {
+    fn new(sources: &Sources) -> Bar {
+        let expected = sources
+            .sources
+            .iter()
+            .map(|s| {
+                if s.filter.is_some() {
+                    APPROX_DOWNLOAD_BYTES
+                } else {
+                    APPROX_DOWNLOAD_BYTES / 64
+                }
+            })
+            .collect::<Vec<_>>();
+        Bar {
+            done: vec![0; expected.len()],
+            expected,
+            last: 0.0,
+        }
+    }
+
+    fn download(&mut self, index: usize, p: &DownloadProgress) -> f32 {
+        if let Some(total) = p.bytes_total {
+            self.expected[index] = total;
+        }
+        self.done[index] = p.bytes_done;
+        self.set(DOWNLOAD_SHARE * self.download_ratio())
+    }
+
+    fn finished(&mut self, index: usize, bytes: u64) {
+        self.expected[index] = bytes;
+        self.done[index] = bytes;
+    }
+
+    fn download_ratio(&self) -> f32 {
+        let expected: u64 = self
+            .expected
+            .iter()
+            .zip(&self.done)
+            .map(|(e, d)| (*e).max(*d))
+            .sum();
+        let done: u64 = self.done.iter().sum();
+        if expected == 0 {
+            1.0
+        } else {
+            (done as f64 / expected as f64) as f32
+        }
+    }
+
+    fn import(&mut self, p: &importer::Progress) -> f32 {
+        use importer::Phase;
+        // Rows/elements have no known total: approach the end of the phase asymptotically.
+        let creep = |n: u64, scale: f64| (1.0 - (-(n as f64) / scale).exp()) as f32;
+        // Shares from a real import (M4, 21 s): WordNet 0.4 s, reading 11.5 s, resolving
+        // 3.4 s, writing 3.6 s (3.4M rows), full-text 0.9 s, ANALYZE 0.4 s, VACUUM 1 s.
+        let phase = match p.phase {
+            Phase::Wordnet => 0.02 * creep(p.lines_read, 1e6),
+            Phase::Reading => {
+                let r = if p.bytes_total == 0 {
+                    0.0
+                } else {
+                    (p.bytes_read as f64 / p.bytes_total as f64) as f32
+                };
+                0.02 + 0.53 * r.min(1.0)
+            }
+            Phase::Resolving => 0.55,
+            Phase::Writing => 0.71 + 0.18 * creep(p.rows_written, 2e6),
+            Phase::Indexing | Phase::FullText => 0.89,
+            Phase::Analyze => 0.93,
+            Phase::Vacuum => 0.95,
+            Phase::Finishing => 0.99,
+        };
+        self.set(DOWNLOAD_SHARE + (1.0 - DOWNLOAD_SHARE) * phase)
+    }
+
+    fn set(&mut self, f: f32) -> f32 {
+        self.last = self.last.max(f.clamp(0.0, 1.0));
+        self.last
+    }
+}
+
+/// How often, and how far apart, [`swap_in`] retries a rename that Windows refused.
+const SWAP_RETRIES: u32 = 5;
+const SWAP_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Replaces `live` with `staging` by an atomic rename (same directory). The caller must have
 /// closed every connection to `live` first (Windows refuses to rename over an open file).
 /// Retries briefly (e.g. 5 × 200 ms) on Windows sharing violations. On error `live` is
 /// unchanged and `staging` is kept, so the caller can retry.
+///
+/// Uses [`std::fs::rename`], which replaces an existing `live`: on Unix that is `rename(2)`,
+/// atomic within one volume. On Windows std renames by handle with
+/// `FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS` and falls back to
+/// `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`; both are atomic on NTFS within one volume. Either
+/// way, a `live` that some process still has open without `FILE_SHARE_DELETE` (SQLite opens
+/// without it) makes the rename fail with a sharing violation (32), lock violation (33) or
+/// access denied (5): those are retried, nothing else is. Other platforms never retry.
 pub fn swap_in(staging: &Path, live: &Path) -> Result<(), Error> {
-    let _ = (staging, live);
-    todo!()
+    let mut attempt = 0;
+    loop {
+        match fs::rename(staging, live) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < SWAP_RETRIES && retryable(&e) => {
+                attempt += 1;
+                std::thread::sleep(SWAP_RETRY_DELAY);
+            }
+            Err(e) => return Err(Error::io(live, e)),
+        }
+    }
+}
+
+/// A rename error that may go away once another handle to the file is closed.
+#[cfg(windows)]
+fn retryable(e: &io::Error) -> bool {
+    // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+    matches!(e.raw_os_error(), Some(5 | 32 | 33))
+}
+
+#[cfg(not(windows))]
+fn retryable(_: &io::Error) -> bool {
+    false
 }
 
 /// Update errors. The `Display` text is shown to the user.
@@ -161,4 +416,68 @@ pub enum Error {
     Sources(String),
     #[error(transparent)]
     Import(#[from] importer::Error),
+}
+
+impl Error {
+    pub(crate) fn io(path: &Path, source: io::Error) -> Error {
+        Error::Io {
+            path: path.to_owned(),
+            source,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dl(done: u64, total: Option<u64>) -> DownloadProgress {
+        DownloadProgress {
+            bytes_done: done,
+            bytes_total: total,
+            lines_kept: None,
+        }
+    }
+
+    #[test]
+    fn in_data_dir_layout() {
+        let o = UpdateOptions::in_data_dir(Path::new("/d"), Sources::embedded());
+        assert_eq!(o.work_dir, Path::new("/d/update-work"));
+        assert_eq!(o.staging, Path::new("/d/dict.db.new"));
+    }
+
+    #[test]
+    fn bar_is_weighted_by_bytes_and_monotonic() {
+        let mut bar = Bar::new(&Sources::embedded());
+        assert_eq!(bar.download(0, &dl(0, Some(900))), 0.0);
+        // Content-Length known for the big one; the small one is still a guess.
+        let half = bar.download(0, &dl(450, Some(900)));
+        assert!(half > 0.0 && half < DOWNLOAD_SHARE / 2.0, "{half}");
+        bar.finished(0, 900);
+        let f = bar.download(1, &dl(50, Some(100)));
+        assert!((f - DOWNLOAD_SHARE * 950.0 / 1000.0).abs() < 1e-4, "{f}");
+        bar.finished(1, 100);
+        assert!((bar.download(1, &dl(100, Some(100))) - DOWNLOAD_SHARE).abs() < 1e-6);
+        let mut last = DOWNLOAD_SHARE;
+        for phase in [
+            importer::Phase::Wordnet,
+            importer::Phase::Reading,
+            importer::Phase::Resolving,
+            importer::Phase::Writing,
+            importer::Phase::Indexing,
+            importer::Phase::FullText,
+            importer::Phase::Analyze,
+            importer::Phase::Vacuum,
+            importer::Phase::Finishing,
+        ] {
+            let f = bar.import(&importer::Progress {
+                phase,
+                ..Default::default()
+            });
+            assert!(f >= last && f <= 1.0, "{phase:?}: {f}");
+            last = f;
+        }
+        // A smaller value afterwards does not move the bar back.
+        assert_eq!(bar.download(0, &dl(0, None)), last);
+    }
 }

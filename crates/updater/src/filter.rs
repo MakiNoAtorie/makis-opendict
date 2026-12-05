@@ -11,9 +11,13 @@ use flate2::bufread::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use serde_json::{Map, Value};
 
+/// The `filter` value in `sources.toml` that selects this filter.
+pub const KAIKKI_ES_EN: &str = "kaikki-es-en";
+
 /// How often (in lines read) the progress hook is called.
 const PROGRESS_EVERY_LINES: u64 = 4096;
 
+/// Counts from one run of the `kaikki-es-en` filter (recorded in `manifest.toml`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct FilterStats {
     /// Non-blank input lines.
@@ -96,7 +100,7 @@ fn process_line(line: &str, out: &mut Vec<u8>) -> Result<Option<u64>, ()> {
 
 /// Filter decompressed JSONL lines from `input` into plain JSONL on `output`.
 /// `progress` is called periodically (and once at the end) with the running stats.
-pub fn filter_lines(
+fn filter_lines(
     mut input: impl BufRead,
     mut output: impl Write,
     mut progress: impl FnMut(&FilterStats),

@@ -224,6 +224,7 @@ dependencies = [
  "importer",
  "serde",
  "serde_json",
+ "updater",
 ]
 
 [[package]]
@@ -3219,8 +3220,16 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 name = "updater"
 version = "0.1.0"
 dependencies = [
+ "dict-core",
+ "fixtures",
+ "flate2",
  "importer",
+ "serde",
+ "serde_json",
+ "sha2",
  "thiserror 2.0.21",
+ "toml",
+ "ureq",
 ]
 
 [[package]]
@@ -3891,11 +3900,9 @@ dependencies = [
  "fixtures",
  "flate2",
  "rusqlite",
- "serde",
  "serde_json",
  "sha2",
- "toml",
- "ureq",
+ "updater",
 ]
 
 [[package]]

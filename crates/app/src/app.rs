@@ -21,12 +21,19 @@
 //!
 //! The global hotkey ([`HotkeyService`]) shows and focuses the window and the search box. It
 //! is never registered in bench mode.
+//!
+//! "Update database" (SPEC checkpoint 7, [`crate::update`]): Settings → Dictionary, or the
+//! missing-DB screen, opens a confirmation; the update then runs on a worker thread with a
+//! status strip at the bottom of every screen, and [`App::finish_update`] swaps the new DB in.
 
 use std::io::Write as _;
-use std::path::Path;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use dict_core::{Dict, Direction, Entry, EntryId, FormMatch, WordKey, locate_db};
+use dict_core::{
+    Candidate, CandidateSource, DB_FILE_NAME, DbLocation, Dict, Direction, Entry, EntryId,
+    FormMatch, WordKey, locate_db,
+};
 use eframe::egui::{
     self, Id, Ui, UiBuilder, WidgetInfo, accesskit, os::OperatingSystem,
     text_selection::CCursorRange, widgets::text_edit::TextEditState,
@@ -44,14 +51,17 @@ use crate::prefs::{self, HotkeyEditor};
 use crate::search::{Refresh, Search};
 use crate::settings::Settings;
 use crate::theme::{self, ThemeChoice};
-use crate::user::UserData;
+use crate::update::{self, BenchUpdate, StripAction, SwapResult, Update};
+use crate::user::{self, UserData};
 
 /// Bench mode (`OPENDICT_BENCH=1`, used by `cargo xtask gui-bench`): prints `first-frame`
 /// once the window has content on screen; with `OPENDICT_BENCH_QUERY=<word>` that content
 /// includes the lookup of the word and its first hit's entry. Bench mode uses an in-memory
 /// `user.db`, never touches the user's eframe state and never registers the global hotkey.
-/// For screenshots: `OPENDICT_BENCH_SCREEN=settings|about` opens that screen and
-/// `OPENDICT_BENCH_THEME=light|dark` fixes the theme.
+/// For screenshots: `OPENDICT_BENCH_SCREEN=settings|about|update-confirm` opens that screen
+/// (`update-confirm`: Settings with the update confirmation open),
+/// `OPENDICT_BENCH_UPDATE=progress|done|failed|swap-failed` shows a canned update strip, and
+/// `OPENDICT_BENCH_THEME=light|dark` fixes the theme. Bench mode never starts an update.
 #[derive(Debug, Clone, Default)]
 pub struct Bench {
     pub query: Option<String>,
@@ -59,6 +69,9 @@ pub struct Bench {
     pub direction: Option<Direction>,
     pub screen: Option<Screen>,
     pub theme: Option<ThemeChoice>,
+    /// Open the update confirmation dialog.
+    pub update_confirm: bool,
+    pub update: Option<BenchUpdate>,
 }
 
 impl Bench {
@@ -68,11 +81,13 @@ impl Bench {
             query: var("OPENDICT_BENCH_QUERY"),
             direction: var("OPENDICT_BENCH_DIR").and_then(|d| d.parse().ok()),
             screen: var("OPENDICT_BENCH_SCREEN").and_then(|s| match s.as_str() {
-                "settings" => Some(Screen::Settings),
+                "settings" | "update-confirm" => Some(Screen::Settings),
                 "about" => Some(Screen::About),
                 _ => None,
             }),
             theme: var("OPENDICT_BENCH_THEME").and_then(|t| t.parse().ok()),
+            update_confirm: var("OPENDICT_BENCH_SCREEN").as_deref() == Some("update-confirm"),
+            update: var("OPENDICT_BENCH_UPDATE").and_then(|u| u.parse().ok()),
         })
     }
 }
@@ -91,14 +106,74 @@ enum Db {
 }
 
 /// Finds and opens `dict.db` (`--db`, `OPENDICT_DB`, data dir, next to the executable).
+#[cfg(test)]
 fn open_db(db_flag: Option<&Path>) -> Db {
-    let loc = locate_db(db_flag);
+    open_located(&locate_db(db_flag))
+}
+
+fn open_located(loc: &DbLocation) -> Db {
     let Some(path) = &loc.found else {
-        return Db::Missing(MissingDb::new(&loc, None));
+        return Db::Missing(MissingDb::new(loc, None));
     };
     match Dict::open(path) {
         Ok(d) => Db::Ready(d),
-        Err(e) => Db::Missing(MissingDb::new(&loc, Some(e.to_string()))),
+        Err(e) => Db::Missing(MissingDb::new(loc, Some(e.to_string()))),
+    }
+}
+
+/// How [`swap_db`] went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Swap {
+    /// The new DB is in place and open.
+    Replaced,
+    /// The rename failed (the error): the old DB is open again, the staging file is kept.
+    RenameFailed(String),
+    /// The rename worked but the new DB cannot be opened (the error).
+    OpenFailed(String),
+}
+
+/// Swaps the staged DB in at `live` and opens it. `old` (the DB in use) is dropped first:
+/// Windows refuses to rename over an open file, so no connection to it may remain. On a
+/// failed rename the old DB is reopened.
+fn swap_db(old: Db, staging: &Path, live: &Path) -> (Db, Swap) {
+    let old = match old {
+        Db::Ready(d) => {
+            let path = d.path().to_owned();
+            drop(d);
+            Err(path)
+        }
+        Db::Missing(m) => Ok(m),
+    };
+    match updater::swap_in(staging, live) {
+        Ok(()) => match Dict::open(live) {
+            Ok(d) => (Db::Ready(d), Swap::Replaced),
+            Err(e) => {
+                let loc = DbLocation {
+                    found: Some(live.to_owned()),
+                    tried: vec![Candidate {
+                        source: CandidateSource::DataDir,
+                        path: live.to_owned(),
+                        exists: true,
+                    }],
+                };
+                let db = Db::Missing(MissingDb::new(&loc, Some(e.to_string())));
+                (db, Swap::OpenFailed(e.to_string()))
+            }
+        },
+        Err(e) => {
+            let db = match old {
+                Ok(missing) => Db::Missing(missing),
+                Err(path) => open_located(&DbLocation {
+                    found: Some(path.clone()),
+                    tried: vec![Candidate {
+                        source: CandidateSource::DataDir,
+                        path,
+                        exists: true,
+                    }],
+                }),
+            };
+            (db, Swap::RenameFailed(e.to_string()))
+        }
     }
 }
 
@@ -180,6 +255,13 @@ pub struct App {
     persist: bool,
     bench: Option<Bench>,
     frames: u64,
+    /// "Update database" (checkpoint 7).
+    update: Update,
+    /// The explicit `--db` / `OPENDICT_DB` choice at start, if any (for the notice after an
+    /// update, see [`update::location_notice`]).
+    explicit_db: Option<(CandidateSource, PathBuf)>,
+    /// The Settings screen's "Dictionary" rows, built when first shown.
+    dict_rows: Option<Vec<(&'static str, String)>>,
 }
 
 impl App {
@@ -246,8 +328,18 @@ impl App {
         } else {
             UserData::open(dict_core::user_db_path().as_deref())
         };
+        let loc = locate_db(db_flag);
+        let explicit_db = update::explicit_source(&loc);
+        let mut upd = bench
+            .as_ref()
+            .and_then(|b| b.update)
+            .map(Update::bench)
+            .unwrap_or_default();
+        if bench.as_ref().is_some_and(|b| b.update_confirm) {
+            upd.request();
+        }
         Self {
-            db: open_db(db_flag),
+            db: open_located(&loc),
             settings,
             search,
             entry: None,
@@ -271,6 +363,9 @@ impl App {
             persist,
             bench,
             frames: 0,
+            update: upd,
+            explicit_db,
+            dict_rows: None,
         }
     }
 
@@ -323,6 +418,9 @@ impl App {
                 Err(e) => self.hotkey_editor.message = Some(Err(e.to_string())),
             },
             prefs::Action::HotkeyDefault => self.set_hotkey(ctx, &default_hotkey()),
+            prefs::Action::UpdateDatabase => {
+                self.update.request();
+            }
         }
     }
 
@@ -355,6 +453,13 @@ impl App {
             && h.poll(ctx)
         {
             self.focus_search(ctx);
+        }
+        if self.update.confirming() {
+            // The confirmation dialog is modal: no shortcut acts behind it; Esc closes it.
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.update.close_confirm();
+            }
+            return Keys::default();
         }
         if self.hotkey_editor.capturing && self.screen == Screen::Settings {
             // The Settings screen takes every key press.
@@ -857,6 +962,152 @@ impl App {
         }
     }
 
+    /// Why the update cannot start here, if it cannot: bench mode never goes online, and
+    /// without a data dir there is nowhere to put the new DB.
+    fn update_allowed(&self) -> Result<(), &'static str> {
+        if self.bench.is_some() {
+            Err("Off in bench mode.")
+        } else if dict_core::data_dir().is_none() {
+            Err("There is no data directory (no home directory) to put the dictionary in.")
+        } else {
+            Ok(())
+        }
+    }
+
+    /// "Download and update": starts the worker (never in bench mode).
+    fn start_update(&mut self, ctx: &egui::Context) {
+        if self.update_allowed().is_err() {
+            return;
+        }
+        let Some(dir) = dict_core::data_dir() else {
+            return;
+        };
+        let ctx = ctx.clone();
+        self.update
+            .start(update::real_job(dir), move || ctx.request_repaint());
+    }
+
+    /// The worker built a new DB: close the old one, swap the new one in, open it, and
+    /// rebuild everything that refers to the old DB's entry ids.
+    ///
+    /// The update always writes to `<data dir>/dict.db`, which is opened for this session.
+    /// On the next start that file is found too, unless an explicit `--db`/`OPENDICT_DB`
+    /// names another file (then [`update::location_notice`] says so): in
+    /// `dict_core::locate_db`'s order the data dir comes before "next to the executable"
+    /// and "next to the .app", so a DB found there before the update is shadowed by the new
+    /// one from now on.
+    fn finish_update(&mut self, outcome: &updater::UpdateOutcome) {
+        let Some(dir) = dict_core::data_dir() else {
+            self.update.swapped(SwapResult::SwapFailed(
+                "there is no data directory to put the dictionary in".into(),
+            ));
+            return;
+        };
+        let live = dir.join(DB_FILE_NAME);
+        let shown_key = self.entry.as_ref().map(|s| WordKey::of(&s.entry.summary));
+        // Nothing else holds a connection: the search, the entry on screen, the lists and the
+        // About data keep only plain data (and entry ids), and take `&Dict` when they need it.
+        let placeholder = Db::Missing(MissingDb {
+            tried: Vec::new(),
+            error: None,
+            data_dir: None,
+        });
+        let old = std::mem::replace(&mut self.db, placeholder);
+        let (db, swap) = swap_db(old, &outcome.staging, &live);
+        self.db = db;
+        let result = match swap {
+            Swap::Replaced => {
+                let (source, path) = self.explicit_db.clone().unzip();
+                SwapResult::Done {
+                    notice: update::location_notice(source, path.as_deref(), &live),
+                }
+            }
+            Swap::RenameFailed(e) => SwapResult::SwapFailed(e),
+            Swap::OpenFailed(e) => SwapResult::OpenFailed(e),
+        };
+        let replaced = !matches!(result, SwapResult::SwapFailed(_));
+        self.update.swapped(result);
+        if replaced {
+            self.after_new_db(shown_key);
+        }
+    }
+
+    /// After the DB changed: entry ids changed, so everything holding them is rebuilt. The
+    /// back/forward stack is cleared (its visits hold ids; history and favorites are keyed
+    /// by `WordKey` and survive). The query is run again, and the entry that was on screen
+    /// is selected again if the new DB still has it.
+    fn after_new_db(&mut self, shown_key: Option<WordKey>) {
+        self.entry = None;
+        self.entry_error = None;
+        self.debounce.cancel();
+        self.nav = NavStack::default();
+        self.history = None;
+        self.favorites = None;
+        self.history_sel = ListSel::default();
+        self.favorites_sel = ListSel::default();
+        self.about = None;
+        self.dict_rows = None;
+        let mut search = Search::new(self.search.direction);
+        search.query = std::mem::take(&mut self.search.query);
+        self.search = search;
+        let Db::Ready(dict) = &self.db else { return };
+        self.search.refresh(dict);
+        if let Some(id) = shown_key.and_then(|k| user::resolve(dict, &k)) {
+            self.search.select_id(id);
+        }
+        self.load_selected();
+    }
+
+    /// Per frame: the worker's progress, a finished build to swap in, the strip's elapsed
+    /// time.
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        if self.update.poll() {
+            ctx.request_repaint();
+        }
+        if let Some(outcome) = self.update.pending_swap() {
+            self.finish_update(&outcome);
+            ctx.request_repaint();
+        }
+        if self.update.busy() {
+            // The elapsed time in the strip.
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+    }
+
+    /// The update's status strip (bottom, every screen) and its confirmation dialog.
+    fn update_ui(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        if self.update.strip_visible() {
+            let mut action = None;
+            egui::Panel::bottom("update").show(ui, |ui| {
+                ui.add_space(2.0);
+                action = update::strip(ui, &self.update, Instant::now());
+                ui.add_space(2.0);
+            });
+            match action {
+                Some(StripAction::Cancel) => self.update.cancel(),
+                Some(StripAction::Dismiss) => self.update.dismiss(),
+                Some(StripAction::RetrySwap) => {
+                    self.update.retry_swap();
+                }
+                None => {}
+            }
+            if action.is_some() {
+                ctx.request_repaint();
+            }
+        }
+        if self.update.confirming() {
+            match update::confirm_dialog(&ctx, self.update_allowed()) {
+                Some(true) => self.start_update(&ctx),
+                Some(false) => self.update.close_confirm(),
+                None => {}
+            }
+            if !self.update.confirming() {
+                ctx.request_repaint();
+            }
+        }
+    }
+
     /// The Settings or About screen: a bar with the way back, then the screen.
     fn screen_ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
@@ -878,6 +1129,7 @@ impl App {
             ui.add_space(4.0);
         });
         self.status_line(ui);
+        self.update_ui(ui);
         let mac = ctx.os() == OperatingSystem::Mac;
         let mut action = None;
         egui::CentralPanel::default().show(ui, |ui| match self.screen {
@@ -890,6 +1142,11 @@ impl App {
                 about::show(ui, self.about.as_ref(), mac);
             }
             Screen::Settings => {
+                if self.dict_rows.is_none()
+                    && let Db::Ready(dict) = &self.db
+                {
+                    self.dict_rows = Some(about::dictionary_rows(dict));
+                }
                 let hotkey_default = if self.bench.is_some() {
                     String::new()
                 } else {
@@ -904,6 +1161,8 @@ impl App {
                     hotkey_default,
                     hotkey_enabled: self.bench.is_none(),
                     editor: &mut self.hotkey_editor,
+                    dictionary: self.dict_rows.as_deref().unwrap_or_default(),
+                    update_busy: self.update.busy(),
                 };
                 action = prefs::show(ui, view);
             }
@@ -937,6 +1196,7 @@ impl App {
         }
 
         self.status_line(ui);
+        self.update_ui(ui);
 
         let mut action = LeftAction::None;
         egui::Panel::left("results")
@@ -1021,10 +1281,19 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.frames += 1;
         let ctx = ui.ctx().clone();
+        self.poll_update(&ctx);
         let keys = self.frame_start(&ctx);
         match (&self.db, self.screen) {
-            (Db::Missing(m), _) => {
-                egui::CentralPanel::default().show(ui, |ui| m.show(ui));
+            (Db::Missing(_), _) => {
+                self.update_ui(ui);
+                let busy = self.update.busy();
+                let mut download = false;
+                if let Db::Missing(m) = &self.db {
+                    egui::CentralPanel::default().show(ui, |ui| download = m.show(ui, busy));
+                }
+                if download && self.update.request() {
+                    ctx.request_repaint();
+                }
             }
             (Db::Ready(_), Screen::Main) => self.main_ui(ui, keys),
             (Db::Ready(_), _) => self.screen_ui(ui),
@@ -1045,6 +1314,12 @@ impl eframe::App for App {
         if self.persist {
             self.settings.save(storage);
         }
+    }
+
+    /// Quitting during an update cancels it and waits briefly for the worker to clean up
+    /// (see [`update::EXIT_WAIT`]); it never waits forever.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.update = Update::default();
     }
 
     /// Off in bench mode and with `OPENDICT_STATE_DIR=none`: then nothing is written to the
@@ -1089,5 +1364,92 @@ mod tests {
         assert!(m.tried[0].2);
         assert!(m.error.is_some(), "{m:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn lookup_first(d: &Dict, q: &str, dir: Direction) -> (EntryId, WordKey) {
+        let res = d.lookup(q, dir).unwrap();
+        let e = &res.hits.first().expect("a hit").entry;
+        (e.id, WordKey::of(e))
+    }
+
+    /// The worker's result simulated: a second fixture DB (other entry ids) as the staging
+    /// file. The swap replaces the live DB, the new one is open, the query runs again, and
+    /// favorites and history resolve against it by their WordKey.
+    #[test]
+    fn swap_replaces_the_live_db_and_user_data_survives() {
+        use crate::lists::ListItem;
+        use crate::test_db::{dict_from, fixture_dict};
+
+        let (live_dir, old) = fixture_dict("swap-live");
+        let live = live_dir.0.join(DB_FILE_NAME);
+        let (perro_old, perro) = lookup_first(&old, "perro", Direction::EsEn);
+        let mut u = UserData::in_memory();
+        assert!(u.set_favorite(&perro, true));
+        u.push_history("perro", Direction::EsEn, &perro);
+
+        // The "new" DB: without `casa`, so the ids after it move. (Some fixture lines are
+        // deliberately not JSON: they stay.)
+        let lines: Vec<String> = fixtures::kaikki::fixture_lines(None)
+            .into_iter()
+            .filter(|l| {
+                !serde_json::from_str::<serde_json::Value>(l)
+                    .is_ok_and(|v| v["word"] == "casa" && v["lang_code"] == "es")
+            })
+            .collect();
+        let (new_dir, new) = dict_from("swap-new", lines);
+        drop(new);
+        let staging = live_dir.0.join("dict.db.new");
+        std::fs::rename(new_dir.0.join(DB_FILE_NAME), &staging).unwrap();
+
+        let (db, swap) = swap_db(Db::Ready(old), &staging, &live);
+        assert_eq!(swap, Swap::Replaced);
+        assert!(!staging.exists());
+        let Db::Ready(dict) = db else {
+            panic!("the new DB is not open")
+        };
+        assert_eq!(dict.path(), live.as_path());
+
+        // The query again, on the new DB.
+        let mut search = Search::new(Direction::EsEn);
+        search.query = "perro".into();
+        assert_eq!(search.refresh(&dict), Refresh::Changed);
+        let row = search.selected_row().expect("perro is found");
+        assert_ne!(row.id, perro_old, "the ids changed with the rebuild");
+        assert_eq!(dict.entry(row.id).unwrap().summary.word, "perro");
+
+        // Favorites and history resolve by WordKey.
+        for mut item in u
+            .favorites()
+            .into_iter()
+            .map(ListItem::from_favorite)
+            .chain(u.history().into_iter().map(ListItem::from_history))
+        {
+            let id = item.target(&dict).expect("still resolves");
+            assert_eq!(id, row.id);
+        }
+    }
+
+    /// A failed rename (here: no staging file) reopens the old DB, unchanged.
+    #[test]
+    fn a_failed_swap_reopens_the_old_db() {
+        let (live_dir, old) = crate::test_db::fixture_dict("swap-fail");
+        let live = live_dir.0.join(DB_FILE_NAME);
+        let (id, _) = lookup_first(&old, "perro", Direction::EsEn);
+        let (db, swap) = swap_db(Db::Ready(old), &live_dir.0.join("dict.db.new"), &live);
+        assert!(matches!(swap, Swap::RenameFailed(_)), "{swap:?}");
+        let Db::Ready(dict) = db else {
+            panic!("the old DB was not reopened")
+        };
+        assert_eq!(lookup_first(&dict, "perro", Direction::EsEn).0, id);
+
+        // Without a DB before, the missing-DB screen stays.
+        let m = MissingDb {
+            tried: Vec::new(),
+            error: Some("x".into()),
+            data_dir: None,
+        };
+        let (db, swap) = swap_db(Db::Missing(m.clone()), &live_dir.0.join("nope"), &live);
+        assert!(matches!(swap, Swap::RenameFailed(_)));
+        assert!(matches!(db, Db::Missing(got) if got == m));
     }
 }

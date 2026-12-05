@@ -182,6 +182,25 @@ impl AboutModel {
     }
 }
 
+/// The Settings screen's "Dictionary" rows: the file, when it was built (its modification
+/// time, as on the About screen), its size and the sources' dump dates.
+pub fn dictionary_rows(dict: &Dict) -> Vec<(&'static str, String)> {
+    let mut rows = vec![("File", dict.path().display().to_string())];
+    if let Some(t) = modified_unix(dict.path()) {
+        rows.push(("Built", ymd(t)));
+    }
+    if let Ok(m) = std::fs::metadata(dict.path()) {
+        rows.push(("Size", crate::update::bytes_text(m.len())));
+    }
+    for s in dict.meta().sources() {
+        if let Some(d) = s.get("last_modified").filter(|d| !d.is_empty()) {
+            let name = s.name().unwrap_or(&s.id).to_owned();
+            rows.push(("Data from", format!("{name}: {d}")));
+        }
+    }
+    rows
+}
+
 fn modified_unix(p: &Path) -> Option<i64> {
     let t = std::fs::metadata(p).ok()?.modified().ok()?;
     i64::try_from(t.duration_since(UNIX_EPOCH).ok()?.as_secs()).ok()

@@ -11,6 +11,16 @@ publish.workspace = true
 [dependencies]
 importer = { workspace = true }
 thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+flate2 = { workspace = true }
+ureq = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+fixtures = { workspace = true }
+dict-core = { workspace = true }
 
 [lints]
 workspace = true

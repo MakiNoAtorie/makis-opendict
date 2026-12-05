@@ -3,10 +3,8 @@
 mod bench;
 mod ci;
 mod fetch;
-mod filter;
 mod gen_fixtures;
 mod gui_bench;
-mod manifest;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;

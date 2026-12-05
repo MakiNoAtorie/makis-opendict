@@ -1,6 +1,6 @@
-//! The Settings screen: theme, font (applied at once, no restart), text size and the global
-//! hotkey. It only draws and reports what the user asked for ([`Action`]); the app applies
-//! it (`App::apply`).
+//! The Settings screen: theme, font (applied at once, no restart), text size, the dictionary
+//! in use with "Update database…" (checkpoint 7) and the global hotkey. It only draws and
+//! reports what the user asked for ([`Action`]); the app applies it (`App::apply`).
 
 use eframe::egui::{self, Event, RichText, Ui, UiBuilder, WidgetInfo, accesskit};
 
@@ -18,6 +18,8 @@ pub enum Action {
     Hotkey(String),
     /// Back to the platform default.
     HotkeyDefault,
+    /// "Update database…": open the confirmation dialog.
+    UpdateDatabase,
 }
 
 /// The hotkey editor's state.
@@ -44,6 +46,10 @@ pub struct View<'a> {
     /// False in bench mode: no hotkey is ever registered there.
     pub hotkey_enabled: bool,
     pub editor: &'a mut HotkeyEditor,
+    /// The dictionary in use: (label, value) rows (`crate::about::dictionary_rows`).
+    pub dictionary: &'a [(&'static str, String)],
+    /// An update is running: the button is off.
+    pub update_busy: bool,
 }
 
 /// A sample with the characters the fonts must cover (Spanish, IPA).
@@ -208,6 +214,37 @@ fn body(ui: &mut Ui, v: View<'_>) -> Option<Action> {
         ui.weak("Pixel fonts change size in whole steps of their grid, so they stay sharp.");
     }
 
+    heading(ui, "Dictionary");
+    if v.dictionary.is_empty() {
+        ui.weak("No dictionary is open.");
+    } else {
+        egui::Grid::new("dictionary_rows")
+            .num_columns(2)
+            .show(ui, |ui| {
+                for (label, value) in v.dictionary {
+                    ui.weak(*label);
+                    ui.add(egui::Label::new(value.as_str()).wrap());
+                    ui.end_row();
+                }
+            });
+    }
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        let b = ui
+            .add_enabled(!v.update_busy, egui::Button::new("Update database…"))
+            .on_hover_text("Download the latest data and rebuild the dictionary (asks first)");
+        b.widget_info(|| {
+            WidgetInfo::labeled(accesskit::Role::Button, !v.update_busy, "Update database")
+        });
+        if b.clicked() {
+            action = Some(Action::UpdateDatabase);
+        }
+        if v.update_busy {
+            ui.weak("An update is running (see the bar at the bottom).");
+        }
+    });
+    ui.weak("Downloads fresh data and rebuilds the dictionary. The only time the app goes online.");
+
     heading(ui, "Global hotkey");
     ui.label("Shows the app and puts the cursor in the search box, from any app.");
     if !v.hotkey_enabled {
@@ -305,6 +342,8 @@ mod tests {
                         hotkey_default: "Alt+Super+D".into(),
                         hotkey_enabled: true,
                         editor,
+                        dictionary: &[("File", "/x/dict.db".into())],
+                        update_busy: false,
                     },
                 )
             },
