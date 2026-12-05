@@ -220,7 +220,11 @@ mod tests {
     /// back on).
     #[test]
     fn every_font_covers_spanish_and_ipa() {
-        const REQUIRED: &str = "ñüÑÜ¿¡áéíóúÁÉÍÓÚ€ɲʎɾβθðɣʝʃʒŋˈˌːəɪʊɛɔæɑʌ‹›→←↑↓·×−©";
+        const REQUIRED: &str = "ñüÑÜ¿¡áéíóúÁÉÍÓÚ€ɲʎɾβθðɣʝʃʒŋˈˌːəɪʊɛɔæɑʌ‹›→←↑↓↔·×−©–—…“”";
+        // The About screen also draws the third-party notices verbatim.
+        let notices = crate::about::THIRD_PARTY_NOTICES
+            .chars()
+            .filter(|c| !c.is_ascii());
         for f in &FONTS {
             let ctx = egui::Context::default();
             let sizes = f.sizes(DEFAULT_TEXT_SIZE, 1.0);
@@ -232,6 +236,7 @@ mod tests {
             let missing: String = ctx.fonts_mut(|fonts| {
                 REQUIRED
                     .chars()
+                    .chain(notices.clone())
                     .filter(|&c| !fonts.has_glyph(&id, c))
                     .collect()
             });

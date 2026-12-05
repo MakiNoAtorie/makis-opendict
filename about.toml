@@ -1,0 +1,25 @@
+# cargo-about config for THIRD-PARTY-NOTICES.txt (see about.hbs for the regeneration command).
+# Only licenses that a linked crate actually needs. Priority order: crates offering
+# "MIT OR Apache-2.0" are listed under Apache-2.0.
+accepted = ["Apache-2.0", "MIT", "ISC", "BSD-3-Clause", "Zlib", "MPL-2.0", "Unicode-3.0", "CDLA-Permissive-2.0"]
+targets = ["aarch64-apple-darwin","x86_64-apple-darwin","x86_64-pc-windows-msvc"]
+ignore-dev-dependencies = true
+
+# ring: cargo-about's built-in "ring" workaround no longer matches ring 0.17's files, so the
+# crate is clarified by hand. LICENSE-other-bits is ring's own ISC text; LICENSE-BoringSSL
+# starts with the Apache-2.0 text (the checksum covers only the start..end slice; the Go and
+# Chromium notices after it concern test code that is not linked).
+[ring.clarify]
+license = "Apache-2.0 AND ISC"
+
+[[ring.clarify.files]]
+path = "LICENSE-other-bits"
+license = "ISC"
+checksum = "f025ccfb7dfb6bdfedc75ca0f67acc69e6fb4998143d834f7c2f38a29989680f"
+
+[[ring.clarify.files]]
+path = "LICENSE-BoringSSL"
+license = "Apache-2.0"
+checksum = "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+start = "                                 Apache License"
+end = "   limitations under the License.\n"

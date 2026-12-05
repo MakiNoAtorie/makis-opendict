@@ -253,7 +253,7 @@ All targets are measured on a reference machine, which is recorded in the CSV (e
 - A smoke test that does an import, then a query, then checks the result, running against a 1% sample of the real dumps. It is opt-in (`cargo run --release -p xtask -- smoke`) and is not part of `cargo xtask ci`, because it needs the downloaded dumps.
 
 ## Packaging (v0 minimum)
-- macOS: an `.app` bundle, ad-hoc signed. Notarization is out of scope for v0.
+- macOS: an `.app` bundle, ad-hoc signed. Notarization is out of scope for v0. **[done]** `cargo xtask bundle` builds `target/dist/makis-opendict.app` (universal, `dev.makis.opendict`, macOS 13+, no icon yet) and `makis-opendict-<version>-macos-universal.zip` with a `READ ME FIRST.txt`. Third-party notices: `cargo about generate -m crates/app/Cargo.toml -c about.toml about.hbs -o crates/app/assets/THIRD-PARTY-NOTICES.txt` (committed; regenerate after dependency changes). eframe's `default_fonts` feature is off, since the app loads only its own fonts.
 - Windows: a portable `.zip` containing `app.exe`. An MSI installer is out of scope for v0.
 - `dict.db` is distributed as a separate download next to the app, not embedded in the binary.
 - *Carried over from the CP6 review (do these when packaging is built):*

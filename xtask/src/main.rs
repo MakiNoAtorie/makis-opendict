@@ -1,6 +1,7 @@
-//! Dev tasks: `cargo xtask ci`, `cargo xtask fetch`, `cargo xtask bench`, `cargo xtask gui-bench`, `cargo xtask smoke`.
+//! Dev tasks: `cargo xtask ci`, `cargo xtask fetch`, `cargo xtask bench`, `cargo xtask gui-bench`, `cargo xtask smoke`, `cargo xtask bundle`.
 
 mod bench;
+mod bundle;
 mod ci;
 mod fetch;
 mod gen_fixtures;
@@ -34,6 +35,8 @@ enum Command {
     GuiBench(gui_bench::GuiBenchArgs),
     /// Opt-in smoke test: import a 1% sample of the real dumps and check a few lookups.
     Smoke(smoke::SmokeArgs),
+    /// Build the macOS .app (universal, ad-hoc signed) and a zip under target/dist/.
+    Bundle(bundle::BundleArgs),
 }
 
 /// The workspace root, derived from this crate's manifest dir (not the cwd).
@@ -55,6 +58,7 @@ fn run() -> Result<()> {
         Command::Bench(args) => bench::run(&root, &args),
         Command::GuiBench(args) => gui_bench::run(&root, &args),
         Command::Smoke(args) => smoke::run(&root, &args),
+        Command::Bundle(args) => bundle::run(&root, &args),
     }
 }
 
