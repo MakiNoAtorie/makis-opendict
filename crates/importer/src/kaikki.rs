@@ -16,7 +16,7 @@ pub(crate) struct LangProbe {
     pub lang_code: Option<String>,
 }
 
-/// A dictionary entry (one word + pos + etymology), as the Spanish handler needs it.
+/// A dictionary entry (one word + pos + etymology), as the language handlers need it.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct RawEntry {
@@ -27,6 +27,10 @@ pub(crate) struct RawEntry {
     pub senses: Vec<RawSense>,
     pub forms: Vec<RawForm>,
     pub sounds: Vec<RawSound>,
+    /// English entries: the (already Spanish-only) translation table.
+    pub translations: Vec<RawTranslation>,
+    pub synonyms: Vec<RawRelated>,
+    pub antonyms: Vec<RawRelated>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -38,6 +42,35 @@ pub(crate) struct RawSense {
     pub form_of: Vec<RawLink>,
     pub alt_of: Vec<RawLink>,
     pub examples: Vec<RawExample>,
+    pub translations: Vec<RawTranslation>,
+    pub synonyms: Vec<RawRelated>,
+    pub antonyms: Vec<RawRelated>,
+}
+
+/// A `translations` item. `sense` is the translation-table label, not a gloss.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct RawTranslation {
+    pub code: Option<String>,
+    pub lang_code: Option<String>,
+    pub word: Option<String>,
+    pub sense: Option<String>,
+    pub tags: Vec<String>,
+}
+
+impl RawTranslation {
+    /// A Spanish item (`code` or `lang_code` is `es`).
+    pub fn is_spanish(&self) -> bool {
+        self.code.as_deref() == Some("es") || self.lang_code.as_deref() == Some("es")
+    }
+}
+
+/// A `synonyms`/`antonyms` item.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct RawRelated {
+    pub word: Option<String>,
+    pub sense: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -52,6 +85,20 @@ pub(crate) struct RawExample {
     pub text: Option<String>,
     pub translation: Option<String>,
     pub english: Option<String>,
+    /// kaikki example type: "example", "quotation", ... Quotations are not imported.
+    #[serde(rename = "type")]
+    pub kind: Option<String>,
+    /// Bibliographic reference; only its presence matters (an untyped example with a
+    /// `ref` is a quotation too).
+    #[serde(rename = "ref")]
+    pub reference: Option<serde::de::IgnoredAny>,
+}
+
+impl RawExample {
+    /// Dated literary citations, as opposed to short usage examples (SPEC "Data sources").
+    pub fn is_quotation(&self) -> bool {
+        self.kind.as_deref() == Some("quotation") || self.reference.is_some()
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -112,6 +159,25 @@ mod tests {
         .unwrap();
         assert_eq!(e.word, "a");
         assert_eq!(e.senses[0].examples[0].text.as_deref(), Some("t"));
+    }
+
+    #[test]
+    fn translations_and_relations_parse() {
+        let e: RawEntry = serde_json::from_str(
+            r#"{"translations":[{"code":"es","word":"perro","sense":"animal","tags":["masculine"],"roman":"x"},
+                               {"lang_code":"es","note":"n"}],
+                "synonyms":[{"word":"hound","source":"Thesaurus:dog"}],
+                "senses":[{"glosses":["g"],"antonyms":[{"word":"cat","sense":"s"}],
+                           "translations":[{"code":"fr","word":"chien"}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(e.translations[0].word.as_deref(), Some("perro"));
+        assert_eq!(e.translations[0].sense.as_deref(), Some("animal"));
+        assert!(e.translations[1].is_spanish());
+        assert_eq!(e.translations[1].word, None);
+        assert_eq!(e.synonyms[0].word.as_deref(), Some("hound"));
+        assert_eq!(e.senses[0].antonyms[0].sense.as_deref(), Some("s"));
+        assert!(!e.senses[0].translations[0].is_spanish());
     }
 
     #[test]

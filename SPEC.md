@@ -10,7 +10,7 @@ It uses open data only and builds one local database.
 - during development (cargo, `xtask fetch`)
 - when the end user presses **Update database** in the app (checkpoint 7). Nothing else triggers it.
 
-Outside those two cases everything works 100% offline, for as long as needed. All network code lives in one crate, `updater`. `cargo xtask ci` enforces this: it fails if a networking crate appears in the dependency tree of `dict-core` or `dict-cli`, or of `app` once `updater` is pruned from it (`cargo tree --prune updater`).
+Outside those two cases everything works 100% offline, for as long as needed. All network code lives in one crate, `updater`. `cargo xtask ci` enforces this: it fails if a networking crate appears in the dependency tree of `dict-core`, `dict-cli` or `importer`, or of `app` once `updater` is pruned from it (`cargo tree --prune updater`).
 
 ## Platforms
 - macOS 13+ (Apple Silicon and Intel, shipped as a universal binary)
@@ -44,6 +44,7 @@ Notes:
 - **Share-alike:** `dict.db` is a derivative of Wiktionary, so any `dict.db` that is distributed is CC-BY-SA 4.0. The app code keeps its own license.
 - **Why the raw dump:** kaikki's per-language files (`kaikki.org-dictionary-<Lang>.jsonl`) are deprecated and due for removal. The raw dump is the supported format. (kaikki's `es-extract` comes from *Spanish* Wiktionary, so its glosses are in Spanish and it is not usable here.)
 - **Filtered at download time:** the full dump is about 2.9 GB because it covers every language in English Wiktionary. `xtask fetch` streams it (download → gunzip → filter → gzip) and never stores the full dump. Two filters run: it keeps only entries with `lang_code` `es` or `en`, and it removes every translation that is not Spanish (in the top-level `translations` and in each sense's `translations`). It also removes the `categories` lists (top level and per sense), which are Wiktionary maintenance data and are never used. Every other field is kept, so later checkpoints can still use it. The result is `data/raw/kaikki-es-en.jsonl.gz`, which is what the importer reads. Once `dict.db` is built, `data/raw/` can be deleted.
+- **Examples:** only short usage examples are imported. Quotations (kaikki example `type == "quotation"`, or any example with a `ref`) are dropped in both languages. They are mostly dated literary citations (550k English ones, averaging 300 characters) that document a word's history, not its use.
 - **Sources, no pinning:** `data/sources.toml` lists each source's URL, license and attribution. Checksums are not pinned: kaikki serves only mutable "latest" URLs, regenerated about weekly, with no dated archives.
 - **Update step:** `xtask fetch` is the only networked step, and it is run only when someone wants fresh data. It downloads into `data/raw/` and writes `data/raw/manifest.toml`. For each file the manifest records the URL, the download time, the HTTP `Last-Modified`, and the SHA-256 and size of both the upstream bytes and the stored file. For the kaikki dump it also records the number of lines read and kept. The importer runs offline and copies the manifest into `meta`, so the About screen shows exactly which data the DB was built from.
 - **Attribution inside the app:** an "About & Licenses" view with each source, its dump date, its license, and links. This metadata is read from the `meta` table, so it always matches the DB that is loaded.
@@ -89,10 +90,13 @@ entries(id INTEGER PRIMARY KEY, lang TEXT,           -- 'es' | 'en'
         ipa TEXT, n_senses INTEGER);                  -- n_senses: ranking tiebreak
 senses(id INTEGER PRIMARY KEY, entry_id INT, ord INT, gloss TEXT, tags TEXT);  -- tags space-separated
 examples(sense_id INT, ord INT, text TEXT, translation TEXT);
-translations(sense_id INT, target_lang TEXT, term TEXT, term_fold TEXT, source TEXT);
-                                                     -- source: 'gloss' | 'wikt-translations'
+translations(entry_id INT, sense_id INT NULL,       -- sense_id NULL: not matched to a sense
+             sense_label TEXT NULL,                  -- Wiktionary translation-table label, e.g. 'animal'
+             target_lang TEXT, term TEXT, term_fold TEXT, tags TEXT,
+             source TEXT);                           -- source: 'gloss' | 'wikt-translations'
 forms(form TEXT, form_fold TEXT, entry_id INT, tags TEXT);  -- inflection -> lemma entry
 relations(entry_id INT, sense_id INT NULL, kind TEXT,       -- 'syn' | 'ant'
+          sense_label TEXT NULL,                            -- wikt: sense label; oewn: synset definition (groups synonyms)
           term TEXT, source TEXT);                          -- 'oewn' | 'wikt'
 -- text columns are NOT NULL except ipa, tags, examples.translation, relations.sense_id; meta is WITHOUT ROWID
 CREATE INDEX ... ON entries(lang, word_fold);
@@ -126,7 +130,8 @@ favorites(lang TEXT, word TEXT, pos TEXT, added_ts INTEGER, PRIMARY KEY(lang, wo
   Form-only entries are not shown as headwords; they only feed `forms`.
   - Chains are followed: about 7% of `form_of` links point at a word that is itself only a form (`notados` → `notado` → `notar`). The importer resolves these transitively, up to 3 hops, and keeps the tags of the original form (checkpoint 3). An ambiguous form shows every lemma, each labelled with the tags of the form (e.g. "1st pers. sing. preterite of").
 - **EN→ES:**
-  - The primary source is the `translations` field of English entries, filtered to Spanish (`code == "es"`). Each translation is attached to its sense by the `sense` gloss text.
+  - The primary source is the `translations` field of English entries, filtered to Spanish (`code == "es"`).
+  - **Attaching translations to senses:** a translation's `sense` is a short translation-table label ("animal", "male canine", "contented, joyous"). It almost never equals a gloss: in the 2026-10-30 dump, 652 of 146,597 do. The importer matches labels to senses with a word-overlap score and an order constraint, because translation tables follow sense order (a monotonic alignment). A label with no confident match keeps `sense_id NULL`. The label is always stored, so the UI can show "animal: perro" either way. The same matching applies to Wiktionary synonyms that carry a `sense` label.
   - The secondary source is the reverse index of ES→EN glosses (`source='gloss'`). It is shown below the primary results with less emphasis.
 - **Merging duplicates:** the dedupe key is `(lang, word, pos, etym_no)` for entries. For translations and relations it is `(normalized term, sense)`. Synonyms from OEWN and from Wiktionary are unioned, and the `source` of each is kept.
 - **Direction toggle:** ES→EN / EN→ES / Synonyms. The last direction used is remembered. Words spelled the same in both languages (`once`, `red`, `sale`) follow the toggle; the app does not auto-detect the language.
@@ -162,13 +167,20 @@ favorites(lang TEXT, word TEXT, pos TEXT, added_ts INTEGER, PRIMARY KEY(lang, wo
    *Done when:* `cargo xtask ci` passes, including the Windows cross-check, and `xtask fetch` downloads the dumps and records their SHA-256 and metadata in `data/raw/manifest.toml`.
 1. **Importer: ES→EN.** Stream-parse the Spanish (`lang_code == "es"`) entries of the raw dump into entries, senses, examples, forms, and gloss translations. Folding (`dict_core::fold`) is built here, because the importer needs it for `word_fold`/`form_fold`.
    *Done when:*
-   - the row counts are within the expected range and are logged to `meta`. Ranges, from the 2026-10-30 dump (814k Spanish lines, 85% of them form-only): `es` entries 100k–135k, senses 120k–180k, examples 15k–30k, forms 1.5M–2.6M (1.67M usable lemma `forms` rows plus 731k `form_of`/`alt_of` links, before deduplication)
+   - the row counts are within the expected range and are logged to `meta`. Ranges, from the 2026-10-30 dump (814k Spanish lines, 85% of them form-only): `es` entries 100k–135k, senses 120k–180k, examples 5k–10k (usage examples only; quotations are dropped, see "Data sources → Examples": 6.9k kept, 13k dropped), forms 1.5M–2.6M (1.67M usable lemma `forms` rows plus 731k `form_of`/`alt_of` links, before deduplication)
    - `importer --sample canción` prints the entry
    - `fui` resolves to `ir` and `ser`
    - the full import takes under 10 minutes on a dev machine
-2. **Importer: EN→ES and synonyms.** Stream the English (`lang_code == "en"`) entries of the raw dump: keep entries that have Spanish translations or syn/ant data, and add OEWN. Merge duplicates as specified.
+2. **Importer: EN→ES and synonyms.** Stream the English (`lang_code == "en"`) entries of the raw dump: keep entries that have Spanish translations or syn/ant data, or that appear in OEWN, and add OEWN. Merge duplicates as specified.
+   - OEWN is parsed as a stream (WN-LMF XML). Its `DOCTYPE` names an external DTD URL, which must never be fetched. Synonyms of a word are the other members of each of its synsets, labelled with the synset definition. Antonyms come from `SenseRelation relType="antonym"`. OEWN parts of speech map n→noun, v→verb, a/s→adj, r→adv. An English headword counts as "in OEWN" only if OEWN has the same lemma *and* mapped pos. An OEWN lemma with no kept kaikki headword of that pos gets a minimal `en` entry, with one sense per synset (the definition as gloss) and IPA from OEWN, so the Synonyms view covers it.
+   - Expected ranges, from the 2026-10-30 dump: 182k English headwords have Spanish translations or syn/ant, and OEWN adds some. `en` entries 180k–280k; `wikt-translations` rows 130k–150k; relations 0.8M–1.8M; `en` examples 70k–110k (usage examples only).
    *Done when:* `dog` → `perro` (attached to the right sense), `happy` has OEWN synonyms that are labelled by source, and the DB size is recorded.
 3. **Search core and CLI.** Folding, ranking tiers, prefix scan, FTS fallback, lemma resolution. `dict-cli query --dir es-en <q>`.
+   - Carried over from checkpoints 1–2:
+     - **Chained form_of resolution:** see "Lemma resolution".
+     - **Compact `forms` storage, without losing anything:** store each tag set once, referenced by id. Today it is 196 MB of the 500 MB DB.
+     - **Merging lemma labels in the display:** `fui` shows two near-identical tag sets, one from the form entry and one from the lemma's table.
+     - **Mapping kaikki pos `name` (proper noun) to OEWN `n`:** without it, "Paris" gets a separate OEWN-only noun entry.
    *Done when:*
    - golden tests pass for the ranking cases (`ano`/`año`, `cancion`, `fui`, `once`, an empty query, a query with no hits)
    - the benchmark meets the lookup target

@@ -1,4 +1,5 @@
-//! The curated Spanish corpus and the noise lines. All text is invented.
+//! The curated Spanish corpus and the noise lines. All text is invented. The English corpus is
+//! in `english.rs`.
 
 use serde_json::{Value, json};
 
@@ -25,6 +26,10 @@ const NO_TAGS: [&str; 0] = [];
 /// (etymology 1) and noun (etymology 2); `angular` and `seco` (no-gloss senses); `fantasma`
 /// (no `senses` key); `llama` twice (same word/pos/etymology, different senses); `perro`
 /// carries unknown fields at entry, sense and example level (`x_unknown_*`).
+///
+/// Words spelled the same as English ones: `once` (above), `red` (noun, "net"; English `red` is
+/// a colour), and `sale` (form of the verb `salir`, which has its own lemma entry; English
+/// `sale` is a noun).
 pub fn spanish_corpus() -> Vec<Value> {
     let mut v: Vec<EntryBuilder> = Vec::new();
 
@@ -641,6 +646,56 @@ pub fn spanish_corpus() -> Vec<Value> {
             .field("x_unknown_scalar", json!("ignored")),
     );
 
+    // --- spelled like English words: red (net), sale (form of salir) ------------------------------
+    v.push(
+        es("red", "noun")
+            .etymology_text("Inherited from a Latin word for a net.")
+            .head_template("es-noun", "red f (plural redes)")
+            .form("redes", ["plural"])
+            .junk_forms()
+            .sense(
+                sense(["net (mesh of cords used for catching)"])
+                    .tags(["feminine"])
+                    .example(
+                        example("Los pescadores echaron la red.")
+                            .english("The fishermen cast the net."),
+                    ),
+            )
+            .sense(sense(["network"]).tags(["feminine"]))
+            .ipa("/ˈre(ð)/")
+            .ipa("[ˈre̞ð]"),
+    );
+    v.push(
+        es("salir", "verb")
+            .head_template("es-verb", "salir (first-person singular present salgo)")
+            .form(
+                "salgo",
+                ["first-person", "indicative", "present", "singular"],
+            )
+            .form(
+                "sale",
+                ["indicative", "present", "singular", "third-person"],
+            )
+            .form(
+                "salió",
+                ["indicative", "preterite", "singular", "third-person"],
+            )
+            .junk_forms()
+            .sense(sense(["to go out; to leave"]).tags(["intransitive"]))
+            .sense(sense(["to come out"]).tags(["intransitive"]))
+            .ipa("/saˈliɾ/"),
+    );
+    v.push(
+        es("sale", "verb")
+            .head_template("head", "sale")
+            .sense(form_sense(
+                "third-person singular present indicative of",
+                "salir",
+                ["indicative", "present", "singular", "third-person"],
+            ))
+            .ipa("/ˈsale/"),
+    );
+
     // --- other lemmas for gloss lookups --------------------------------------------------------------
     v.push(
         es("rojo", "adj")
@@ -671,45 +726,19 @@ pub fn spanish_corpus() -> Vec<Value> {
 /// 1. a malformed JSON line (truncated; contains `"lang_code":"es"`)
 /// 2. an empty line
 /// 3. a French entry (`"lang_code":"fr"`)
-/// 4. three English entries (`"lang_code":"en"`: `house`, `once`, `sing`); `house` has Spanish
-///    `translations` with and without a `sense`
+///
+/// English entries are not noise: see [`english_corpus`](super::english_corpus). Their Spanish
+/// `translations` carry a nested `"lang_code":"es"`, which must not make the importer take an
+/// English line for a Spanish one.
 pub fn noise_lines() -> Vec<String> {
     let fr = entry("fr", "maison", "noun")
         .sense(sense(["house"]).tags(["feminine"]))
-        .build();
-    // Spanish translations as the filtered file has them: top-level, one tied to a sense by its
-    // gloss text and one without a `sense` (a kaikki quirk), plus one inside the sense.
-    let en_house = entry("en", "house", "noun")
-        .sense(sense(["a building for people to live in"]).field(
-            "translations",
-            json!([{"code": "es", "lang": "Spanish", "word": "hogar"}]),
-        ))
-        .ipa("/haʊs/")
-        .field(
-            "translations",
-            json!([
-                {"code": "es", "lang": "Spanish", "lang_code": "es", "word": "casa",
-                 "sense": "a building for people to live in", "tags": ["feminine"]},
-                {"code": "es", "lang": "Spanish", "lang_code": "es", "word": "vivienda"}
-            ]),
-        )
-        .build();
-    let en_once = entry("en", "once", "adv")
-        .sense(sense(["one time"]))
-        .build();
-    let en_sing = entry("en", "sing", "verb")
-        .form("sang", ["past"])
-        .form("sung", ["participle", "past"])
-        .sense(sense(["to produce musical sounds with the voice"]).synonyms(["chant"]))
         .build();
     vec![
         r#"{"word":"casa","lang_code":"es","pos":"noun","senses":[{"glosses":["unterminated"#
             .to_owned(),
         String::new(),
         to_line(&fr),
-        to_line(&en_house),
-        to_line(&en_once),
-        to_line(&en_sing),
     ]
 }
 
@@ -857,6 +886,7 @@ mod tests {
     #[test]
     fn noise_includes_each_case() {
         let n = noise_lines();
+        assert_eq!(n.len(), 3);
         assert!(n.iter().any(|l| l.is_empty()));
         assert!(
             n.iter()
@@ -866,15 +896,35 @@ mod tests {
             .iter()
             .filter_map(|l| serde_json::from_str(l).ok())
             .collect();
-        assert!(parsed.iter().any(|v| v["lang_code"] == "fr"));
-        assert!(parsed.iter().filter(|v| v["lang_code"] == "en").count() >= 2);
-        // translations with and without a `sense`
-        let tr: Vec<&Value> = parsed
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0]["lang_code"], "fr");
+        // English entries are corpus entries now, not noise.
+        assert!(n.iter().all(|l| !l.contains("\"lang_code\":\"en\"")));
+    }
+
+    #[test]
+    fn same_spelling_words_exist_in_both_languages() {
+        let c = spanish_corpus();
+        let red = find(&c, "red", None);
+        let glosses: Vec<&str> = red["senses"]
+            .as_array()
+            .unwrap()
             .iter()
-            .filter_map(|v| v["translations"].as_array())
-            .flatten()
+            .map(|s| s["glosses"][0].as_str().unwrap())
             .collect();
-        assert!(tr.iter().any(|t| t.get("sense").is_some()));
-        assert!(tr.iter().any(|t| t.get("sense").is_none()));
+        assert!(glosses[0].starts_with("net"));
+        assert!(glosses.contains(&"network"));
+        let sale = find(&c, "sale", None);
+        assert_eq!(sale["senses"][0]["form_of"][0]["word"], "salir");
+        let salir = find(&c, "salir", None);
+        assert!(
+            salir["forms"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["form"] == "sale")
+        );
+        find(&c, "once", Some("1"));
+        find(&c, "once", Some("2"));
     }
 }

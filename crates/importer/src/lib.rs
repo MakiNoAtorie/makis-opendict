@@ -2,21 +2,37 @@
 //! update (checkpoint 7); `main.rs` is a thin CLI over it.
 //!
 //! # Pipeline
+//! 0. **OEWN**: stream-parse `english-wordnet-2025.xml.gz` ([`oewn`]) into a compact in-memory
+//!    lexicon. The English handler needs it to decide which headwords to keep. A missing file is
+//!    allowed: the import runs without OEWN and records `source.oewn.status = missing`.
 //! 1. **Stream** `kaikki-es-en.jsonl.gz` once (`MultiGzDecoder`, one line at a time). Each line
 //!    is first parsed for its top-level `lang_code` only ([`kaikki::LangProbe`]) and handed to
-//!    the language handler for that code (checkpoint 1: `es`; checkpoint 2 adds `en` beside it
-//!    in [`handle_line`]). Handlers fill one shared in-memory [`store::Store`].
-//! 2. **Finalize**: resolve form→lemma links against all headwords, assign entry ids in sorted
-//!    order, sort and deduplicate `forms`.
-//! 3. **Write** `<out>.tmp`: bulk-load pragmas, tables, rows, `meta`, indexes, FTS
-//!    `rebuild` + `optimize`, `ANALYZE`, `VACUUM`, close; then rename atomically to `out`.
+//!    the language handler for that code (`es` or `en`, in [`handle_line`]). Handlers fill one
+//!    shared in-memory [`store::Store`].
+//! 2. **Finalize**: match English translation/synonym labels to senses, add OEWN relations and
+//!    OEWN-only entries, deduplicate ([`en::finish`]); resolve form→lemma links against all
+//!    headwords, assign entry ids in sorted order.
+//! 3. **Write** `<out>.tmp`: bulk-load pragmas, tables and indexes, the entries with their
+//!    senses, examples, translations and relations; drop those from memory; then build, sort,
+//!    deduplicate and write `forms`; `meta`, FTS `rebuild` + `optimize`, `ANALYZE`, `VACUUM`,
+//!    close; then rename atomically to `out`.
+//!
+//! # Memory
+//! Peak RSS on the 2026-10-30 dump is ~780 MB (phys footprint ~715 MB). What keeps it there:
+//! entries are written and dropped before the `forms` rows are built and sorted; `forms` and
+//! lemma-link text lives in a chunked string arena ([`store::StrArena`]); the entry dedupe
+//! index stores hashes, not key copies; tags are interned; indexes are created before the
+//! load (see [`writer::Writer::create`]).
 //!
 //! On any error or cancel the `.tmp` is removed and an existing `out` is untouched.
 //! The result is deterministic: no timestamps or durations are written, ids follow sort order.
 
+mod en;
 mod es;
 mod gloss;
 mod kaikki;
+mod matcher;
+mod oewn;
 pub mod sample;
 pub mod sources;
 mod store;
@@ -47,6 +63,8 @@ pub struct ImportOptions {
 /// The import phase a [`Progress`] report belongs to.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Phase {
+    /// Parsing the OEWN XML. `lines_read` counts XML elements.
+    Wordnet,
     /// Streaming the dump. `bytes_read`/`bytes_total` are compressed bytes.
     #[default]
     Reading,
@@ -54,6 +72,7 @@ pub enum Phase {
     Resolving,
     /// Inserting rows; `rows_written` counts them.
     Writing,
+    /// A cancel point before the full-text index (plain indexes are created up front).
     Indexing,
     FullText,
     Analyze,
@@ -89,6 +108,9 @@ pub enum Error {
     },
     #[error("{path}: invalid manifest: {message}")]
     Manifest { path: PathBuf, message: String },
+    /// The OEWN file is not well-formed WN-LMF XML (or its gzip stream is corrupt).
+    #[error("{path}: invalid WordNet XML: {message}")]
+    Xml { path: PathBuf, message: String },
     #[error("sqlite: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error(transparent)]
@@ -202,17 +224,40 @@ fn run(
     cancel: &AtomicBool,
 ) -> Result<ImportStats, Error> {
     let kaikki = sources::source(sources::KAIKKI_ID);
-    let used = vec![kaikki.clone()];
+    let wordnet = sources::source(sources::OEWN_ID);
+    let oewn_path = opts.data_dir.join(&wordnet.file);
+    let oewn_present = oewn_path
+        .try_exists()
+        .map_err(|e| Error::io(&oewn_path, e))?;
+    let mut used = vec![kaikki.clone()];
+    if oewn_present {
+        used.push(wordnet.clone());
+    }
     // Read the manifest before the long pass, so a corrupt one fails fast.
-    let source_rows = sources::source_meta(&opts.data_dir, &used)?;
+    let mut source_rows = sources::source_meta(&opts.data_dir, &used)?;
+    if !oewn_present {
+        source_rows.push((
+            dict_core::meta_keys::source_key(&wordnet.id, "status"),
+            "missing".into(),
+        ));
+    }
 
     let mut stats = ImportStats::default();
     let mut store = Store::default();
     let mut counters = Counters::new();
+    let oewn = if oewn_present {
+        Some(oewn::read(&oewn_path, &mut counters, progress, cancel)?)
+    } else {
+        None
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled);
+    }
     let path = opts.data_dir.join(&kaikki.file);
     stats.lines_read = stream_kaikki(
         &path,
         &mut store,
+        oewn.as_ref(),
         &mut stats.skipped,
         &mut counters,
         progress,
@@ -227,15 +272,36 @@ fn run(
         lines_read: stats.lines_read,
         ..Progress::default()
     });
+    en::finish(&mut store, oewn.as_ref(), &mut counters);
+    drop(oewn);
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled);
+    }
     let model = store.finalize(&mut counters);
     if cancel.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
     }
 
+    // Entries (and their senses, translations, relations) first, then drop them; only then
+    // build and sort the `forms` rows, so the two never peak together.
     let mut w = writer::Writer::create(tmp, progress, cancel)?;
-    let rows = w.insert(&model)?;
-    drop(model);
+    let store::Finalized {
+        entries,
+        order,
+        folds,
+        tags,
+        forms,
+    } = model;
+    let (mut rows, by_source) = w.insert_entries(&entries, &order, &folds, &tags)?;
+    drop((entries, order, folds));
+    let forms = forms.build(&tags, &mut counters);
+    let n_forms = w.insert_forms(&forms, &tags)?;
+    drop(forms);
+    rows.insert(4, ("forms", n_forms));
     stats.rows = rows.into_iter().map(|(t, n)| (t.to_owned(), n)).collect();
+    for (k, n) in by_source {
+        counters.insert(k.to_owned(), n);
+    }
     stats.counters = counters;
     let mut meta = stats.meta_rows();
     meta.extend(source_rows);
@@ -262,6 +328,7 @@ impl<R: Read> Read for Counting<R> {
 fn stream_kaikki(
     path: &Path,
     store: &mut Store,
+    oewn: Option<&oewn::Oewn>,
     skipped: &mut BTreeMap<String, u64>,
     counters: &mut Counters,
     progress: &mut dyn FnMut(Progress),
@@ -295,7 +362,7 @@ fn stream_kaikki(
             break;
         }
         n += 1;
-        if let Some(reason) = handle_line(&line, store, counters) {
+        if let Some(reason) = handle_line(&line, store, oewn, counters) {
             bump(skipped, reason);
         }
         if n.is_multiple_of(LINE_CHUNK) {
@@ -310,7 +377,12 @@ fn stream_kaikki(
 }
 
 /// Dispatches one line to its language handler. Returns why it was skipped, if it was.
-fn handle_line(line: &[u8], store: &mut Store, counters: &mut Counters) -> Option<&'static str> {
+fn handle_line(
+    line: &[u8],
+    store: &mut Store,
+    oewn: Option<&oewn::Oewn>,
+    counters: &mut Counters,
+) -> Option<&'static str> {
     let line = line.trim_ascii();
     if line.is_empty() {
         return Some("empty_line");
@@ -323,7 +395,10 @@ fn handle_line(line: &[u8], store: &mut Store, counters: &mut Counters) -> Optio
             Ok(entry) => es::handle(entry, store, counters),
             Err(_) => Some("parse_error"),
         },
-        // Checkpoint 2: `Some("en") => en::handle(...)`.
+        Some(en::LANG) => match serde_json::from_slice::<kaikki::RawEntry>(line) {
+            Ok(entry) => en::handle(entry, store, oewn, counters),
+            Err(_) => Some("parse_error"),
+        },
         None => Some("no_lang_code"),
         Some(_) => Some("unhandled_lang"),
     }

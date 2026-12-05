@@ -2,9 +2,12 @@
 //! `kaikki-es-en.jsonl.gz` the importer reads.
 //!
 //! - [`entry`], [`sense`], [`example`]: terse builders for one-off entries in tests.
-//! - [`spanish_corpus`]: a curated, deterministic corpus covering the kaikki quirks.
-//! - [`noise_lines`]: lines the importer must skip or count.
-//! - [`synthetic`]: `n` pseudo-random Spanish entries for determinism / performance tests.
+//! - [`translation`], [`related`]: builders for `translations` and `synonyms`/`antonyms` items.
+//! - [`spanish_corpus`], [`english_corpus`]: curated, deterministic corpora covering the kaikki
+//!   quirks.
+//! - [`noise_lines`]: lines the importer must skip or count (malformed, empty, French).
+//! - [`synthetic`]: `n` pseudo-random Spanish and English entries for determinism / performance
+//!   tests.
 //! - [`to_line`], [`write_jsonl_gz`], [`fixture_lines`]: serialisation like the real file.
 //!
 //! ```
@@ -34,10 +37,12 @@ use flate2::{Compression, GzBuilder};
 use serde_json::{Map, Value, json};
 
 mod corpus;
+mod english;
 mod synthetic;
 
 pub use corpus::{noise_lines, spanish_corpus};
-pub use synthetic::synthetic;
+pub use english::english_corpus;
+pub use synthetic::{synthetic, synthetic_english, synthetic_spanish};
 
 fn strings<S: AsRef<str>>(items: impl IntoIterator<Item = S>) -> Vec<String> {
     items.into_iter().map(|s| s.as_ref().to_owned()).collect()
@@ -75,6 +80,9 @@ pub fn entry(lang_code: &str, word: &str, pos: &str) -> EntryBuilder {
         sounds: Vec::new(),
         forms: Vec::new(),
         head_template: None,
+        translations: Vec::new(),
+        synonyms: Vec::new(),
+        antonyms: Vec::new(),
         extra: Map::new(),
         omit: Vec::new(),
     }
@@ -91,6 +99,9 @@ pub struct EntryBuilder {
     sounds: Vec<Value>,
     forms: Vec<Value>,
     head_template: Option<Value>,
+    translations: Vec<Value>,
+    synonyms: Vec<Value>,
+    antonyms: Vec<Value>,
     extra: Map<String, Value>,
     omit: Vec<String>,
 }
@@ -180,6 +191,24 @@ impl EntryBuilder {
         self
     }
 
+    /// Append an item to the top-level `translations` (a [`TranslationBuilder`] or a raw `Value`).
+    pub fn translation(mut self, item: impl Into<Value>) -> Self {
+        self.translations.push(item.into());
+        self
+    }
+
+    /// Append an item to the entry-level `synonyms` (a [`RelatedBuilder`] or a raw `Value`).
+    pub fn synonym(mut self, item: impl Into<Value>) -> Self {
+        self.synonyms.push(item.into());
+        self
+    }
+
+    /// Append an item to the entry-level `antonyms`.
+    pub fn antonym(mut self, item: impl Into<Value>) -> Self {
+        self.antonyms.push(item.into());
+        self
+    }
+
     /// Set or override any top-level key (also how to add unknown extra fields).
     pub fn field(mut self, key: &str, value: Value) -> Self {
         self.extra.insert(key.to_owned(), value);
@@ -222,6 +251,15 @@ impl EntryBuilder {
         }
         if !self.forms.is_empty() {
             m.insert("forms".into(), Value::Array(self.forms));
+        }
+        for (key, items) in [
+            ("translations", self.translations),
+            ("synonyms", self.synonyms),
+            ("antonyms", self.antonyms),
+        ] {
+            if !items.is_empty() {
+                m.insert(key.into(), Value::Array(items));
+            }
         }
         m.extend(self.extra);
         for key in &self.omit {
@@ -287,6 +325,9 @@ pub struct SenseBuilder {
     examples: Vec<Value>,
     synonyms: Vec<String>,
     antonyms: Vec<String>,
+    synonym_items: Vec<Value>,
+    antonym_items: Vec<Value>,
+    translations: Vec<Value>,
     links: Option<Vec<(String, String)>>,
     senseid: Vec<String>,
     extra: Map<String, Value>,
@@ -356,6 +397,26 @@ impl SenseBuilder {
 
     pub fn antonyms(mut self, words: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
         self.antonyms.extend(strings(words));
+        self
+    }
+
+    /// Add a full `synonyms` item (a [`RelatedBuilder`] or a raw `Value`), after the plain words
+    /// added with [`synonyms`](SenseBuilder::synonyms).
+    pub fn synonym(mut self, item: impl Into<Value>) -> Self {
+        self.synonym_items.push(item.into());
+        self
+    }
+
+    /// Add a full `antonyms` item.
+    pub fn antonym(mut self, item: impl Into<Value>) -> Self {
+        self.antonym_items.push(item.into());
+        self
+    }
+
+    /// Add a sense-level `translations` item (kaikki has a few of these; the importer reads
+    /// the top-level array).
+    pub fn translation(mut self, item: impl Into<Value>) -> Self {
+        self.translations.push(item.into());
         self
     }
 
@@ -458,12 +519,22 @@ impl SenseBuilder {
         if !self.examples.is_empty() {
             m.insert("examples".into(), Value::Array(self.examples));
         }
-        let words = |ws: &[String]| -> Value { ws.iter().map(|w| json!({ "word": w })).collect() };
-        if !self.synonyms.is_empty() {
-            m.insert("synonyms".into(), words(&self.synonyms));
+        let words = |ws: &[String], items: Vec<Value>| -> Vec<Value> {
+            ws.iter()
+                .map(|w| json!({ "word": w }))
+                .chain(items)
+                .collect()
+        };
+        let synonyms = words(&self.synonyms, self.synonym_items);
+        if !synonyms.is_empty() {
+            m.insert("synonyms".into(), Value::Array(synonyms));
         }
-        if !self.antonyms.is_empty() {
-            m.insert("antonyms".into(), words(&self.antonyms));
+        let antonyms = words(&self.antonyms, self.antonym_items);
+        if !antonyms.is_empty() {
+            m.insert("antonyms".into(), Value::Array(antonyms));
+        }
+        if !self.translations.is_empty() {
+            m.insert("translations".into(), Value::Array(self.translations));
         }
         if !links.is_empty() {
             m.insert("links".into(), json!(links));
@@ -580,6 +651,225 @@ impl From<ExampleBuilder> for Value {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Translation and synonym/antonym items
+// ---------------------------------------------------------------------------------------------
+
+/// Start a Spanish `translations` item: `translation("perro").sense("animal").tags(["masculine"])`.
+/// Emits `code`, `lang`, `lang_code` and `word` (plus whatever you set). `sense` is the SHORT
+/// label of the Wiktionary translation table, not a sense gloss, and is omitted unless set.
+pub fn translation(word: &str) -> TranslationBuilder {
+    TranslationBuilder {
+        word: Some(word.to_owned()),
+        ..TranslationBuilder::default()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TranslationBuilder {
+    word: Option<String>,
+    sense: Option<String>,
+    tags: Vec<String>,
+    note: Option<String>,
+    roman: Option<String>,
+    alt: Option<String>,
+    english: Option<String>,
+    topics: Vec<String>,
+    extra: Map<String, Value>,
+}
+
+impl TranslationBuilder {
+    /// The translation-table label (`sense`).
+    pub fn sense(mut self, label: &str) -> Self {
+        self.sense = Some(label.to_owned());
+        self
+    }
+
+    pub fn tags(mut self, tags: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+        self.tags.extend(strings(tags));
+        self
+    }
+
+    pub fn note(mut self, note: &str) -> Self {
+        self.note = Some(note.to_owned());
+        self
+    }
+
+    pub fn roman(mut self, roman: &str) -> Self {
+        self.roman = Some(roman.to_owned());
+        self
+    }
+
+    pub fn alt(mut self, alt: &str) -> Self {
+        self.alt = Some(alt.to_owned());
+        self
+    }
+
+    pub fn english(mut self, text: &str) -> Self {
+        self.english = Some(text.to_owned());
+        self
+    }
+
+    pub fn topics(mut self, topics: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+        self.topics.extend(strings(topics));
+        self
+    }
+
+    /// Drop the `word` key, like the 225 real items that carry only a `note` or `alt`.
+    pub fn no_word(mut self) -> Self {
+        self.word = None;
+        self
+    }
+
+    /// Set or override any key (also how to add unknown extra fields).
+    pub fn field(mut self, key: &str, value: Value) -> Self {
+        self.extra.insert(key.to_owned(), value);
+        self
+    }
+
+    pub fn build(self) -> Value {
+        let mut m = Map::new();
+        m.insert("code".into(), json!("es"));
+        m.insert("lang".into(), json!("Spanish"));
+        m.insert("lang_code".into(), json!("es"));
+        if let Some(w) = self.word {
+            m.insert("word".into(), json!(w));
+        }
+        for (k, v) in [
+            ("sense", self.sense),
+            ("note", self.note),
+            ("roman", self.roman),
+            ("alt", self.alt),
+            ("english", self.english),
+        ] {
+            if let Some(v) = v {
+                m.insert(k.into(), json!(v));
+            }
+        }
+        if !self.tags.is_empty() {
+            m.insert("tags".into(), json!(self.tags));
+        }
+        if !self.topics.is_empty() {
+            m.insert("topics".into(), json!(self.topics));
+        }
+        m.extend(self.extra);
+        Value::Object(m)
+    }
+}
+
+impl From<TranslationBuilder> for Value {
+    fn from(b: TranslationBuilder) -> Value {
+        b.build()
+    }
+}
+
+/// Start a `synonyms`/`antonyms` item: `related("glad").source("Thesaurus:happy")`.
+/// Only `word` is always there; everything else is optional.
+pub fn related(word: &str) -> RelatedBuilder {
+    RelatedBuilder {
+        word: word.to_owned(),
+        ..RelatedBuilder::default()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RelatedBuilder {
+    word: String,
+    tags: Vec<String>,
+    raw_tags: Vec<String>,
+    source: Option<String>,
+    sense: Option<String>,
+    extra_text: Option<String>,
+    english: Option<String>,
+    alt: Option<String>,
+    topics: Vec<String>,
+    extra: Map<String, Value>,
+}
+
+impl RelatedBuilder {
+    pub fn tags(mut self, tags: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+        self.tags.extend(strings(tags));
+        self
+    }
+
+    pub fn raw_tags(mut self, tags: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+        self.raw_tags.extend(strings(tags));
+        self
+    }
+
+    /// `source`, e.g. `"Thesaurus:happy"`.
+    pub fn source(mut self, source: &str) -> Self {
+        self.source = Some(source.to_owned());
+        self
+    }
+
+    /// The `sense` label of an entry-level item.
+    pub fn sense(mut self, label: &str) -> Self {
+        self.sense = Some(label.to_owned());
+        self
+    }
+
+    /// The kaikki `extra` field (free text after the word).
+    pub fn extra_text(mut self, text: &str) -> Self {
+        self.extra_text = Some(text.to_owned());
+        self
+    }
+
+    pub fn english(mut self, text: &str) -> Self {
+        self.english = Some(text.to_owned());
+        self
+    }
+
+    pub fn alt(mut self, alt: &str) -> Self {
+        self.alt = Some(alt.to_owned());
+        self
+    }
+
+    pub fn topics(mut self, topics: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+        self.topics.extend(strings(topics));
+        self
+    }
+
+    /// Set or override any key (also how to add unknown extra fields).
+    pub fn field(mut self, key: &str, value: Value) -> Self {
+        self.extra.insert(key.to_owned(), value);
+        self
+    }
+
+    pub fn build(self) -> Value {
+        let mut m = Map::new();
+        m.insert("word".into(), json!(self.word));
+        for (k, v) in [
+            ("source", self.source),
+            ("sense", self.sense),
+            ("extra", self.extra_text),
+            ("english", self.english),
+            ("alt", self.alt),
+        ] {
+            if let Some(v) = v {
+                m.insert(k.into(), json!(v));
+            }
+        }
+        for (k, v) in [
+            ("tags", self.tags),
+            ("raw_tags", self.raw_tags),
+            ("topics", self.topics),
+        ] {
+            if !v.is_empty() {
+                m.insert(k.into(), json!(v));
+            }
+        }
+        m.extend(self.extra);
+        Value::Object(m)
+    }
+}
+
+impl From<RelatedBuilder> for Value {
+    fn from(b: RelatedBuilder) -> Value {
+        b.build()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Serialisation
 // ---------------------------------------------------------------------------------------------
 
@@ -602,10 +892,36 @@ pub fn write_jsonl_gz(lines: impl IntoIterator<Item = String>, path: &Path) -> i
     enc.finish()?.flush()
 }
 
-/// All the lines of a full fixture file: the curated corpus with [`noise_lines`] spread evenly
-/// through it, followed by `synthetic` entries (`(n, seed)`) if given. Deterministic.
+/// Merge two lists evenly, keeping the order within each (the first wins ties).
+fn interleave<T>(a: Vec<T>, b: Vec<T>) -> Vec<T> {
+    let (la, lb) = (a.len(), b.len());
+    let mut out = Vec::with_capacity(la + lb);
+    let (mut a, mut b) = (
+        a.into_iter().enumerate().peekable(),
+        b.into_iter().enumerate().peekable(),
+    );
+    loop {
+        // Item i of `a` sits at (2i+1)/(2*la) of the way through, item j of `b` at (2j+1)/(2*lb).
+        let take_a = match (a.peek(), b.peek()) {
+            (Some((i, _)), Some((j, _))) => (2 * i + 1) * lb <= (2 * j + 1) * la,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        let next = if take_a { a.next() } else { b.next() };
+        out.extend(next.map(|(_, x)| x));
+    }
+    out
+}
+
+/// All the lines of a full fixture file: [`spanish_corpus`] and [`english_corpus`] interleaved
+/// evenly, with the [`noise_lines`] spread evenly through them, followed by `synthetic` entries
+/// (`(n, seed)`) if given. Deterministic.
 pub fn fixture_lines(synthetic: Option<(usize, u64)>) -> Vec<String> {
-    let corpus: Vec<String> = spanish_corpus().iter().map(to_line).collect();
+    let corpus = interleave(
+        spanish_corpus().iter().map(to_line).collect(),
+        english_corpus().iter().map(to_line).collect(),
+    );
     let noise = noise_lines();
     let mut out = Vec::with_capacity(corpus.len() + noise.len());
     let mut noise_iter = noise.iter().enumerate().peekable();
@@ -670,6 +986,57 @@ mod tests {
     }
 
     #[test]
+    fn interleave_keeps_order_and_spreads() {
+        let v = interleave(vec!["a1", "a2", "a3", "a4"], vec!["b1", "b2"]);
+        assert_eq!(v, ["a1", "b1", "a2", "a3", "b2", "a4"]);
+        assert_eq!(interleave(vec![1, 2], Vec::new()), [1, 2]);
+        assert_eq!(interleave(Vec::<i32>::new(), vec![3]), [3]);
+    }
+
+    #[test]
+    fn related_and_translation_shapes() {
+        let t = translation("perro")
+            .sense("animal")
+            .tags(["masculine"])
+            .build();
+        assert_eq!(
+            t,
+            json!({"code": "es", "lang": "Spanish", "lang_code": "es", "word": "perro",
+                   "sense": "animal", "tags": ["masculine"]})
+        );
+        let t = translation("x").no_word().note("n").alt("a").build();
+        assert!(t.get("word").is_none() && t.get("sense").is_none());
+        let r = related("glad").source("Thesaurus:happy").sense("s").build();
+        assert_eq!(
+            r,
+            json!({"word": "glad", "source": "Thesaurus:happy", "sense": "s"})
+        );
+        let e = entry("en", "happy", "adj")
+            .translation(translation("feliz"))
+            .synonym(related("glad"))
+            .antonym(related("sad"))
+            .sense(
+                sense(["g"])
+                    .synonyms(["a"])
+                    .synonym(related("b").tags(["rare"])),
+            )
+            .build();
+        assert_eq!(e["translations"][0]["word"], "feliz");
+        assert_eq!(e["synonyms"], json!([{"word": "glad"}]));
+        assert_eq!(e["antonyms"], json!([{"word": "sad"}]));
+        assert_eq!(
+            e["senses"][0]["synonyms"],
+            json!([{"word": "a"}, {"word": "b", "tags": ["rare"]}])
+        );
+        assert!(
+            entry("en", "x", "noun")
+                .build()
+                .get("translations")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn gz_roundtrip_is_deterministic() {
         let dir = std::env::temp_dir().join(format!("fixtures-gz-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -689,7 +1056,10 @@ mod tests {
     #[test]
     fn fixture_lines_contains_everything_in_order() {
         let plain = fixture_lines(None);
-        assert_eq!(plain.len(), spanish_corpus().len() + noise_lines().len());
+        assert_eq!(
+            plain.len(),
+            spanish_corpus().len() + english_corpus().len() + noise_lines().len()
+        );
         assert_eq!(plain, fixture_lines(None));
         let with = fixture_lines(Some((50, 7)));
         assert_eq!(with.len(), plain.len() + 50);
@@ -697,6 +1067,26 @@ mod tests {
         for n in noise_lines() {
             assert!(plain.contains(&n));
         }
+        // Spanish and English are interleaved, each in its own order.
+        let lang_of = |l: &String| {
+            serde_json::from_str::<Value>(l)
+                .ok()
+                .and_then(|v| v["lang_code"].as_str().map(str::to_owned))
+        };
+        let langs: Vec<String> = plain.iter().filter_map(lang_of).collect();
+        let first_en = langs.iter().position(|l| l == "en").unwrap();
+        let last_es = langs.iter().rposition(|l| l == "es").unwrap();
+        assert!(first_en < langs.len() / 2 && last_es > langs.len() / 2);
+        let en_words: Vec<&str> = plain
+            .iter()
+            .filter(|l| lang_of(l).as_deref() == Some("en"))
+            .map(|l| &l[..])
+            .collect();
+        let expected: Vec<String> = english_corpus().iter().map(to_line).collect();
+        assert_eq!(
+            en_words,
+            expected.iter().map(String::as_str).collect::<Vec<_>>()
+        );
         // Noise is interleaved, not bunched at the end.
         let first_noise = plain.iter().position(|l| l.is_empty()).unwrap();
         assert!(first_noise < plain.len() - 3);

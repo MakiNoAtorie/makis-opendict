@@ -1,8 +1,9 @@
 //! Thin CLI over the `importer` library.
 //!
 //! - `importer build --data <dir> --out <path>`: run the import, with progress on stderr.
-//! - `importer --sample <word> [--db <path>]`: print every `es` entry for a word (and, if it is
-//!   a form, its lemmas). A debugging view; the real query API is checkpoint 3.
+//! - `importer --sample <word> [--lang es|en] [--db <path>]`: print every entry of that language
+//!   for a word (and, if it is a form, its lemmas). A debugging view; the real query API is
+//!   checkpoint 3.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -28,13 +29,16 @@ struct Cli {
     /// The DB to read with --sample.
     #[arg(long, default_value = "dict.db")]
     db: PathBuf,
+    /// The language of the --sample entries.
+    #[arg(long, default_value = "es", value_parser = ["es", "en"])]
+    lang: String,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
     /// Import the dumps in --data into --out.
     Build {
-        /// Directory with kaikki-es-en.jsonl.gz (and manifest.toml).
+        /// Directory with kaikki-es-en.jsonl.gz (and english-wordnet-2025.xml.gz, manifest.toml).
         #[arg(long)]
         data: PathBuf,
         /// Output DB path.
@@ -48,7 +52,7 @@ fn main() -> anyhow::Result<()> {
     match (cli.cmd, cli.sample) {
         (Some(Cmd::Build { data, out }), _) => build(data, out),
         (None, Some(word)) => {
-            let text = importer::sample::sample(&cli.db, &word)?;
+            let text = importer::sample::sample_lang(&cli.db, &word, &cli.lang)?;
             std::io::stdout().write_all(text.as_bytes())?;
             Ok(())
         }
@@ -107,6 +111,7 @@ fn build(data: PathBuf, out: PathBuf) -> anyhow::Result<()> {
 
 fn describe(p: &Progress) -> String {
     match p.phase {
+        Phase::Wordnet => format!("reading WordNet: {} elements", p.lines_read),
         Phase::Reading => {
             let pct = if p.bytes_total > 0 {
                 100.0 * p.bytes_read as f64 / p.bytes_total as f64

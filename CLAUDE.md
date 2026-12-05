@@ -68,4 +68,6 @@ _(Added by the retrospectives. Keep each lesson to one line: the problem and the
 - Fetch could leave a manifest describing a file that wasn't there. Rule: briefs for file-writing tools must state the failure invariants (what must hold on crash, error and partial write).
 - Agent worktrees are created from `origin/main`, not from local commits, so they missed the prep commit. Rule: briefs for worktree agents name the base commit and start with `git merge --ff-only <sha>`.
 - The fixture brief left out one quirk from SPEC "Testing" (translations without a `sense`), so the reviewer had to add it. Rule: when a brief covers SPEC-listed test cases, copy the SPEC list into the brief verbatim.
+- The orchestrator handed code to the reviewer without running `cargo fmt`, and the gate failed. Rule: everyone (orchestrator included) runs `cargo fmt --all` before handing off.
+- A truncated WordNet XML was accepted silently, because the parser hit EOF without an error. Rule: every parser checks that its input really ended (closing root tag, gzip trailer, expected terminator) and has a truncation test.
 - `cargo xtask` runs a debug build, which is too slow for multi-GB data. Rule: run real-data jobs with `cargo run --release -p xtask -- ...`.

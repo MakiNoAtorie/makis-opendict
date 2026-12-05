@@ -12,7 +12,7 @@ const WINDOWS_TARGET: &str = "x86_64-pc-windows-gnu";
 const MINGW_GCC: &str = "x86_64-w64-mingw32-gcc";
 
 /// Packages that must stay free of networking crates (the 100% offline guarantee, SPEC.md).
-const OFFLINE_PACKAGES: &[&str] = &["app", "dict-cli", "dict-core"];
+const OFFLINE_PACKAGES: &[&str] = &["app", "dict-cli", "dict-core", "importer"];
 
 /// Crates that must never appear in the dependency tree of [`OFFLINE_PACKAGES`].
 const NETWORK_DENYLIST: &[&str] = &[

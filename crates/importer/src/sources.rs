@@ -14,6 +14,9 @@ pub const SOURCES_TOML: &str = include_str!("../../../data/sources.toml");
 /// Id of the kaikki raw-dump source in `sources.toml`.
 pub const KAIKKI_ID: &str = "kaikki-raw";
 
+/// Id of the Open English WordNet source in `sources.toml`.
+pub const OEWN_ID: &str = "oewn";
+
 /// The `sources.toml` fields copied into `meta` as `source.<id>.<field>`.
 const SOURCE_FIELDS: [&str; 5] = ["name", "url", "license", "homepage", "attribution"];
 
@@ -129,5 +132,6 @@ mod tests {
         let all = sources();
         assert!(all.iter().any(|s| s.id == KAIKKI_ID));
         assert_eq!(source(KAIKKI_ID).file, "kaikki-es-en.jsonl.gz");
+        assert_eq!(source(OEWN_ID).file, "english-wordnet-2025.xml.gz");
     }
 }

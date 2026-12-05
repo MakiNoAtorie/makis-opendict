@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use rusqlite::{Connection, params};
 
-use crate::store::Finalized;
+use crate::store::{EntryData, Finalized, Forms, RelSource, TagInterner, merge_forms};
 use crate::{Error, Phase, Progress};
 
 /// Rows between cancel checks / progress reports while inserting.
@@ -60,7 +60,8 @@ impl<'a> Writer<'a> {
         // next run deletes; `out` is replaced only after a clean close. temp_store stays FILE:
         // VACUUM builds a temporary copy of the whole DB, which in memory would double the
         // peak RSS (measured: ~700 MB vs ~450 MB on the real dump). A 16 MB page cache is as
-        // fast as 64 MB here and cuts the peak from ~590 MB to ~400 MB.
+        // fast as 64 MB here and cuts the peak from ~590 MB to ~400 MB (checkpoint 1, Spanish
+        // only).
         conn.execute_batch(
             "PRAGMA journal_mode = OFF;
              PRAGMA synchronous = OFF;
@@ -69,6 +70,13 @@ impl<'a> Writer<'a> {
              PRAGMA cache_size = -16384;",
         )?;
         dict_core::create_dict_schema(&conn)?;
+        // Indexes before the bulk load, not after: every table is inserted in (or close to)
+        // the order of its indexes except `forms(entry_id)` and `translations(target_lang,
+        // term_fold)`, so the load is only ~1 s slower on the real dump. Building them
+        // afterwards runs SQLite's sorter, which memory-maps its temp files: that added
+        // ~120 MB to the peak RSS (measured: 920-1000 MB vs ~840 MB). The DB is byte-identical
+        // either way after VACUUM.
+        dict_core::create_dict_indexes(&conn)?;
         Ok(Self {
             conn,
             ticker: Ticker {
@@ -79,13 +87,20 @@ impl<'a> Writer<'a> {
         })
     }
 
-    /// Inserts every row. Entries, senses, examples and translations follow entry id order;
-    /// forms are already sorted.
-    pub fn insert(&mut self, m: &Finalized) -> Result<RowCounts, Error> {
+    /// Inserts entries, senses, examples, translations and relations, in entry id order. Returns
+    /// the row counts per table and per source (`translations.<source>`, `relations.<source>`).
+    pub fn insert_entries(
+        &mut self,
+        entries: &[EntryData],
+        order: &[u32],
+        folds: &[Option<Box<str>>],
+        tags: &TagInterner,
+    ) -> Result<(RowCounts, RowCounts), Error> {
         let t = &mut self.ticker;
         t.check(Phase::Writing)?;
         let tx = self.conn.unchecked_transaction()?;
-        let (mut n_entries, mut n_senses, mut n_examples, mut n_trans) = (0u64, 0u64, 0u64, 0u64);
+        let (mut n_entries, mut n_senses, mut n_examples) = (0u64, 0u64, 0u64);
+        let (mut n_gloss, mut n_wikt, mut n_rel_wikt, mut n_rel_oewn) = (0u64, 0u64, 0u64, 0u64);
         {
             let mut ins_entry = tx.prepare(
                 "INSERT INTO entries(id, lang, word, word_fold, pos, etym_no, ipa, n_senses)
@@ -97,12 +112,21 @@ impl<'a> Writer<'a> {
             let mut ins_example = tx.prepare(
                 "INSERT INTO examples(sense_id, ord, text, translation) VALUES (?1, ?2, ?3, ?4)",
             )?;
-            let mut ins_trans = tx.prepare(
-                "INSERT INTO translations(sense_id, target_lang, term, term_fold, source)
-                 VALUES (?1, 'en', ?2, ?3, 'gloss')",
+            let mut ins_gloss = tx.prepare(
+                "INSERT INTO translations(entry_id, sense_id, target_lang, term, term_fold, source)
+                 VALUES (?1, ?2, 'en', ?3, ?4, 'gloss')",
+            )?;
+            let mut ins_wikt = tx.prepare(
+                "INSERT INTO translations(entry_id, sense_id, sense_label, target_lang, term,
+                   term_fold, tags, source)
+                 VALUES (?1, ?2, ?3, 'es', ?4, ?5, ?6, 'wikt-translations')",
+            )?;
+            let mut ins_rel = tx.prepare(
+                "INSERT INTO relations(entry_id, sense_id, kind, sense_label, term, source)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
             let mut sense_id = 0i64;
-            for (i, (e, word_fold)) in m.entries.iter().enumerate() {
+            for (i, (e, word_fold)) in Finalized::sorted(entries, order, folds).enumerate() {
                 let entry_id = i as i64 + 1;
                 ins_entry.execute(params![
                     entry_id,
@@ -116,6 +140,7 @@ impl<'a> Writer<'a> {
                 ])?;
                 n_entries += 1;
                 t.tick()?;
+                let first_sense = sense_id + 1;
                 for (ord, s) in e.senses.iter().enumerate() {
                     sense_id += 1;
                     ins_sense.execute(params![
@@ -123,7 +148,7 @@ impl<'a> Writer<'a> {
                         entry_id,
                         ord as i64,
                         &*s.gloss,
-                        s.tags.as_deref()
+                        tags.get_opt(s.tags)
                     ])?;
                     n_senses += 1;
                     t.tick()?;
@@ -138,34 +163,81 @@ impl<'a> Writer<'a> {
                         t.tick()?;
                     }
                     for (term, term_fold) in &s.terms {
-                        ins_trans.execute(params![sense_id, &**term, &**term_fold])?;
-                        n_trans += 1;
+                        ins_gloss.execute(params![entry_id, sense_id, &**term, &**term_fold])?;
+                        n_gloss += 1;
                         t.tick()?;
                     }
                 }
-            }
-            let mut ins_form = tx.prepare(
-                "INSERT INTO forms(form, form_fold, entry_id, tags) VALUES (?1, ?2, ?3, ?4)",
-            )?;
-            for f in &m.forms {
-                ins_form.execute(params![
-                    &*f.form,
-                    f.form_fold(),
-                    f.entry,
-                    m.tags.get_opt(f.tags)
-                ])?;
-                t.tick()?;
+                let Some(en) = &e.en else { continue };
+                let sid = |o: Option<u32>| o.map(|o| first_sense + i64::from(o));
+                for tr in &en.translations {
+                    ins_wikt.execute(params![
+                        entry_id,
+                        sid(tr.sense),
+                        tr.label.as_deref(),
+                        &*tr.term,
+                        &*tr.term_fold,
+                        tags.get_opt(tr.tags)
+                    ])?;
+                    n_wikt += 1;
+                    t.tick()?;
+                }
+                for r in &en.relations {
+                    ins_rel.execute(params![
+                        entry_id,
+                        sid(r.sense),
+                        r.kind.as_str(),
+                        r.label.as_deref(),
+                        &*r.term,
+                        r.source.as_str()
+                    ])?;
+                    match r.source {
+                        RelSource::Wikt => n_rel_wikt += 1,
+                        RelSource::Oewn => n_rel_oewn += 1,
+                    }
+                    t.tick()?;
+                }
             }
         }
         tx.commit()?;
-        Ok(vec![
-            ("entries", n_entries),
-            ("senses", n_senses),
-            ("examples", n_examples),
-            ("translations", n_trans),
-            ("forms", m.forms.len() as u64),
-            ("relations", 0),
-        ])
+        Ok((
+            vec![
+                ("entries", n_entries),
+                ("senses", n_senses),
+                ("examples", n_examples),
+                ("translations", n_gloss + n_wikt),
+                ("relations", n_rel_wikt + n_rel_oewn),
+            ],
+            vec![
+                ("translations.gloss", n_gloss),
+                ("translations.wikt-translations", n_wikt),
+                ("relations.oewn", n_rel_oewn),
+                ("relations.wikt", n_rel_wikt),
+            ],
+        ))
+    }
+
+    /// Inserts the `forms` rows (already sorted and deduplicated). Returns how many.
+    pub fn insert_forms(&mut self, forms: &Forms, tags: &TagInterner) -> Result<u64, Error> {
+        let t = &mut self.ticker;
+        t.check(Phase::Writing)?;
+        let tx = self.conn.unchecked_transaction()?;
+        let n = {
+            let mut ins_form = tx.prepare(
+                "INSERT INTO forms(form, form_fold, entry_id, tags) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            merge_forms(forms, tags, |f| {
+                ins_form.execute(params![
+                    f.form(&forms.strs),
+                    f.form_fold(&forms.strs),
+                    f.entry,
+                    tags.get_opt(f.tags)
+                ])?;
+                t.tick()
+            })?
+        };
+        tx.commit()?;
+        Ok(n)
     }
 
     pub fn insert_meta(&mut self, rows: &[(String, String)]) -> Result<(), Error> {
@@ -180,10 +252,10 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    /// Indexes, FTS rebuild + optimize, ANALYZE, VACUUM, close.
+    /// FTS rebuild + optimize, ANALYZE, VACUUM, close. (The plain indexes exist since
+    /// [`Writer::create`]; the `Indexing` phase is still reported, as a cancel point.)
     pub fn finish(mut self) -> Result<(), Error> {
         self.ticker.check(Phase::Indexing)?;
-        dict_core::create_dict_indexes(&self.conn)?;
         self.ticker.check(Phase::FullText)?;
         self.conn.execute_batch(
             "INSERT INTO gloss_fts(gloss_fts) VALUES('rebuild');

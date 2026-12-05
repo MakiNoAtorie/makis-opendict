@@ -4,11 +4,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use fixtures::kaikki::{entry, fixture_lines, sense, to_line, write_jsonl_gz};
+use fixtures::kaikki::{entry, example, fixture_lines, sense, to_line, write_jsonl_gz};
+use fixtures::wordnet::{oewn_corpus, write_xml_gz};
 use importer::{Error, ImportOptions, ImportStats, Phase, Progress, import, tmp_path};
 use rusqlite::{Connection, OpenFlags};
 
 const KAIKKI_FILE: &str = "kaikki-es-en.jsonl.gz";
+const OEWN_FILE: &str = "english-wordnet-2025.xml.gz";
 
 /// A temp directory removed on drop.
 struct TempDir(PathBuf);
@@ -48,6 +50,10 @@ fn write_lines(dir: &TempDir, lines: Vec<String>) {
     write_jsonl_gz(lines, &dir.path().join(KAIKKI_FILE)).unwrap();
 }
 
+fn write_oewn(dir: &Path) {
+    write_xml_gz(&oewn_corpus(), &dir.join(OEWN_FILE)).unwrap();
+}
+
 fn run(dir: &TempDir) -> Result<ImportStats, Error> {
     import(&opts(dir), &mut |_| {}, &AtomicBool::new(false))
 }
@@ -64,6 +70,7 @@ fn corpus() -> &'static (PathBuf, ImportStats) {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         write_jsonl_gz(fixture_lines(None), &dir.join(KAIKKI_FILE)).unwrap();
+        write_oewn(&dir);
         let o = ImportOptions {
             data_dir: dir.clone(),
             out: dir.join("dict.db"),
@@ -407,7 +414,8 @@ fn ids_follow_sorted_order() {
     let c = db();
     let rows = strings(
         &c,
-        "SELECT word_fold || '|' || word || '|' || pos || '|' || etym_no FROM entries ORDER BY id",
+        "SELECT lang || '|' || word_fold || '|' || word || '|' || pos || '|' || etym_no FROM entries
+         ORDER BY id",
         [],
     );
     let mut sorted = rows.clone();
@@ -418,7 +426,8 @@ fn ids_follow_sorted_order() {
                 p[0].clone(),
                 p[1].clone(),
                 p[2].clone(),
-                p[3].parse::<i64>().unwrap(),
+                p[3].clone(),
+                p[4].parse::<i64>().unwrap(),
             )
         };
         k(a).cmp(&k(b))
@@ -461,7 +470,9 @@ fn noise_lines_are_counted_by_reason() {
     let (_, s) = corpus();
     assert_eq!(s.skipped["parse_error"], 1);
     assert_eq!(s.skipped["empty_line"], 1);
-    assert_eq!(s.skipped["unhandled_lang"], 4); // fr + 3 en
+    assert_eq!(s.skipped["unhandled_lang"], 1); // fr
+    // gizmo and the happy noun: real senses but nothing that keeps them.
+    assert_eq!(s.skipped["en.not_kept"], 2);
     assert_eq!(s.lines_read as usize, fixture_lines(None).len());
 }
 
@@ -476,7 +487,40 @@ fn meta_contents() {
         assert_eq!(s.rows_of(t), n as u64);
         assert!(n > 0, "{t}");
     }
-    assert_eq!(meta(&c, "stats.relations").as_deref(), Some("0"));
+    let n_rel = count(&c, "SELECT count(*) FROM relations", []);
+    assert!(n_rel > 0);
+    assert_eq!(meta(&c, "stats.relations"), Some(n_rel.to_string()));
+    for (k, sql) in [
+        (
+            "stats.translations.gloss",
+            "SELECT count(*) FROM translations WHERE source = 'gloss'",
+        ),
+        (
+            "stats.translations.wikt-translations",
+            "SELECT count(*) FROM translations WHERE source = 'wikt-translations'",
+        ),
+        (
+            "stats.relations.oewn",
+            "SELECT count(*) FROM relations WHERE source = 'oewn'",
+        ),
+        (
+            "stats.relations.wikt",
+            "SELECT count(*) FROM relations WHERE source = 'wikt'",
+        ),
+    ] {
+        let n = count(&c, sql, []);
+        assert!(n > 0, "{k}");
+        assert_eq!(meta(&c, k), Some(n.to_string()), "{k}");
+    }
+    assert!(meta(&c, "stats.en.match.translation_labels.confident").is_some());
+    assert!(meta(&c, "stats.en.entries.oewn_only").is_some());
+    // OEWN was used, so it is credited (no manifest here).
+    assert_eq!(
+        meta(&c, "source.oewn.license").as_deref(),
+        Some("CC-BY 4.0")
+    );
+    assert_eq!(meta(&c, "source.oewn.manifest").as_deref(), Some("missing"));
+    assert_eq!(meta(&c, "source.oewn.status"), None);
     assert_eq!(meta(&c, "stats.lines_read"), Some(s.lines_read.to_string()));
     assert_eq!(meta(&c, "stats.skipped.parse_error").as_deref(), Some("1"));
     assert_eq!(
@@ -552,8 +596,10 @@ bytes = 1
         m("url").as_deref(),
         Some("https://kaikki.org/dictionary/raw-wiktextract-data.jsonl.gz")
     );
-    // OEWN is not imported yet (checkpoint 2), so it is not credited.
+    // No OEWN file in this dir: the import runs without it, does not credit it, says so.
     assert!(meta(&c, "source.oewn.sha256").is_none());
+    assert!(meta(&c, "source.oewn.license").is_none());
+    assert_eq!(meta(&c, "source.oewn.status").as_deref(), Some("missing"));
 }
 
 #[test]
@@ -622,20 +668,365 @@ fn sample_view() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// English: EN→ES translations, synonyms, OEWN
+// ---------------------------------------------------------------------------------------------
+
+/// `term@ord|label|tags` of the Spanish translations of an English entry (`ord` 1-based, `-` if
+/// unmatched), in row order.
+fn es_translations(c: &Connection, word: &str, pos: &str) -> Vec<String> {
+    strings(
+        c,
+        "SELECT t.term || '@' || coalesce(s.ord + 1, '-') || '|' || coalesce(t.sense_label, '')
+                || '|' || coalesce(t.tags, '')
+         FROM translations t JOIN entries e ON e.id = t.entry_id
+         LEFT JOIN senses s ON s.id = t.sense_id
+         WHERE e.lang = 'en' AND e.word = ?1 AND e.pos = ?2 AND t.source = 'wikt-translations'
+           AND t.target_lang = 'es'
+         ORDER BY t.rowid",
+        [word, pos],
+    )
+}
+
+/// `kind term@ord|label|source` of the relations of an English entry.
+fn relations(c: &Connection, word: &str, pos: &str) -> Vec<String> {
+    strings(
+        c,
+        "SELECT r.kind || ' ' || r.term || '@' || coalesce(s.ord + 1, '-') || '|'
+                || coalesce(r.sense_label, '') || '|' || r.source
+         FROM relations r JOIN entries e ON e.id = r.entry_id
+         LEFT JOIN senses s ON s.id = r.sense_id
+         WHERE e.lang = 'en' AND e.word = ?1 AND e.pos = ?2 ORDER BY r.rowid",
+        [word, pos],
+    )
+}
+
+fn en_keys(c: &Connection, word: &str) -> Vec<String> {
+    strings(
+        c,
+        "SELECT pos || ' ' || etym_no FROM entries WHERE lang = 'en' AND word = ?1 ORDER BY id",
+        [word],
+    )
+}
+
+fn has(v: &[String], s: &str) -> bool {
+    v.iter().any(|x| x == s)
+}
+
+#[test]
+fn dog_translations_attach_to_the_right_senses() {
+    let c = db();
+    let t = es_translations(&c, "dog", "noun");
+    assert_eq!(
+        t,
+        [
+            // "animal" occurs only in the meat gloss (sense 3), yet belongs to sense 1.
+            "perro@1|animal|masculine",
+            "chucho@1|animal|colloquial masculine",
+            "perro@2|male canine|masculine",
+            "vaca@4|dreary, unattractive young woman|feminine",
+            "perro@5|morally reprehensible person — see also scoundrel|masculine",
+        ]
+    );
+    assert_eq!(
+        es_translations(&c, "dog", "verb"),
+        ["perseguir@1|follow closely in order to seize|"]
+    );
+    // Reverse lookup: perro -> dog, via the term_fold index.
+    let words = strings(
+        &c,
+        "SELECT DISTINCT e.word FROM translations t JOIN entries e ON e.id = t.entry_id
+         WHERE t.target_lang = 'es' AND t.term_fold = 'perro'",
+        [],
+    );
+    assert_eq!(words, ["dog"]);
+}
+
+#[test]
+fn happy_translations_and_relations() {
+    let c = db();
+    let t = es_translations(&c, "happy", "adj");
+    assert!(has(&t, "feliz@1|pleasure and contentment|"), "{t:?}");
+    assert!(has(&t, "alegre@1|pleasure and contentment|"), "{t:?}");
+    assert!(has(&t, "afortunado@2|good fortune|"), "{t:?}");
+    assert!(has(&t, "dispuesto@3|willing to help|"), "{t:?}");
+    let r = relations(&c, "happy", "adj");
+    // OEWN: one group per synset, labelled with the definition, sense_id NULL.
+    let def = "enjoying or showing or marked by joy or pleasure";
+    for want in [
+        format!("syn glad@-|{def}|oewn"),
+        "syn felicitous@-|marked by good fortune|oewn".to_owned(),
+        "syn well-chosen@-|well expressed and to the point|oewn".to_owned(),
+        format!("ant unhappy@-|{def}|oewn"),
+        // Wiktionary: sense-level items attach to their sense ...
+        "syn cheerful@1||wikt".to_owned(),
+        "ant unhappy@1||wikt".to_owned(),
+        "syn glad@3||wikt".to_owned(),
+        "ant unlucky@2||wikt".to_owned(),
+        // ... entry-level ones by their label, or NULL without one.
+        "syn blithe@1|pleasure and contentment|wikt".to_owned(),
+        "ant glum@1|pleasure and contentment|wikt".to_owned(),
+        "syn keen@3|willing to help|wikt".to_owned(),
+        "syn joyful@-||wikt".to_owned(),
+        "ant dejected@-||wikt".to_owned(),
+    ] {
+        assert!(has(&r, &want), "{want} not in {r:?}");
+    }
+    // glad is both a Wiktionary and an OEWN synonym: both kept, each with its source.
+    assert_eq!(r.iter().filter(|x| x.starts_with("syn glad@")).count(), 2);
+    // The headword itself is never its own synonym.
+    assert!(!r.iter().any(|x| x.starts_with("syn happy@")));
+}
+
+#[test]
+fn english_keep_and_drop_rules() {
+    let c = db();
+    // happy: OEWN has it only as an adjective, and the noun has no data.
+    assert_eq!(en_keys(&c, "happy"), ["adj 0"]);
+    // glad: no Wiktionary data, but OEWN has glad as an adjective.
+    assert_eq!(en_keys(&c, "glad"), ["adj 0"]);
+    assert_eq!(glosses(&c, "glad", "adj"), ["Pleased and grateful."]);
+    assert!(en_keys(&c, "gizmo").is_empty());
+    assert!(lemmas(&c, "gizmos").is_empty());
+    // sale etymology 2 is alt_of only: not a headword.
+    assert_eq!(en_keys(&c, "sale"), ["noun 1"]);
+    // Bank: two etymologies.
+    assert_eq!(en_keys(&c, "bank"), ["noun 1", "noun 2"]);
+    let s = &corpus().1.counters;
+    assert_eq!(s["en.not_kept.oewn_other_pos"], 1);
+    assert_eq!(s["en.not_kept.no_data"], 1);
+    assert_eq!(s["en.forms.on_dropped_entry"], 1);
+    assert_eq!(s["en.kept.oewn"], 1);
+    // English forms only for kept lemmas, and form_of links.
+    assert_eq!(lemma_words(&c, "ran"), ["run verb"]);
+    assert_eq!(lemma_words(&c, "dogs"), ["dog noun", "dog verb"]);
+    assert_eq!(lemma_words(&c, "happier"), ["happy adj"]);
+}
+
+#[test]
+fn oewn_only_entries() {
+    let c = db();
+    // quokka: only in OEWN. One sense per synset, gloss = definition, no tags; entities
+    // (&quot; &amp;) unescaped.
+    assert_eq!(en_keys(&c, "quokka"), ["noun 0"]);
+    assert_eq!(
+        glosses(&c, "quokka", "noun"),
+        ["a small marsupial often called the \"happiest animal\" in news & photos"]
+    );
+    // o'clock: &apos; in the lemma; IPA from OEWN, the US one, in slashes.
+    assert_eq!(en_keys(&c, "o'clock"), ["adv 0"]);
+    let ipa: Option<String> = c
+        .query_row(
+            "SELECT ipa FROM entries WHERE lang = 'en' AND word = 'o''clock'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ipa.as_deref(), Some("/əˈklɑk/"));
+    // Multi-word OEWN lemmas, synonyms back to the kaikki word.
+    assert_eq!(en_keys(&c, "domestic dog"), ["noun 0"]);
+    let r = relations(&c, "domestic dog", "noun");
+    assert!(
+        has(
+            &r,
+            "syn dog@-|a domesticated carnivorous mammal kept as a pet or for work|oewn"
+        ),
+        "{r:?}"
+    );
+    // happy (noun) is not in OEWN, so no OEWN-only entry appears for it either.
+    assert!(!en_keys(&c, "happy").contains(&"noun 0".to_owned()));
+    let tags = count(
+        &c,
+        "SELECT count(*) FROM senses s JOIN entries e ON e.id = s.entry_id
+         WHERE e.word = 'quokka' AND s.tags IS NOT NULL",
+        [],
+    );
+    assert_eq!(tags, 0);
+    assert!(corpus().1.counters["en.entries.oewn_only"] > 10);
+}
+
+#[test]
+fn translation_quirks_tags_and_merging() {
+    let c = db();
+    // house: two noun lines with the same etymology merge; their senses are appended and
+    // the labels are matched over the merged entry. `casa` (in both lines) is stored once.
+    assert_eq!(en_keys(&c, "house"), ["noun 1", "verb 2"]);
+    assert_eq!(
+        glosses(&c, "house", "noun"),
+        [
+            "A building where people live.",
+            "An assembly that makes laws."
+        ]
+    );
+    assert_eq!(
+        es_translations(&c, "house", "noun"),
+        [
+            // A sense-level translation: attached to its sense directly.
+            "hogar@1|a building where people live|",
+            "casa@1|where people live|feminine",
+            "vivienda@1|where people live|feminine",
+            // No `sense` label: sense_id NULL, no label.
+            "hogar@-||masculine",
+            "cámara@2|assembly that makes laws|feminine",
+        ]
+    );
+    let s = &corpus().1.counters;
+    assert_eq!(s["en.duplicates_merged"], 1);
+    assert_eq!(s["en.translations.duplicates_removed"], 1);
+    // An item with no `word` (only a note/alt) is skipped.
+    assert_eq!(s["en.translations.skipped.no_word"], 1);
+    let sing = es_translations(&c, "sing", "verb");
+    assert!(!sing.iter().any(|t| t.starts_with("trinar")), "{sing:?}");
+    assert!(
+        has(&sing, "entonar@1|make musical sounds with the voice|"),
+        "{sing:?}"
+    );
+    // Tags: sorted, space-separated.
+    let sale = es_translations(&c, "sale", "noun");
+    assert!(
+        has(&sale, "rebajas@2|reduced prices|feminine plural"),
+        "{sale:?}"
+    );
+    // Spanish gloss translations carry entry_id and sense_id, no label or tags.
+    let bad = count(
+        &c,
+        "SELECT count(*) FROM translations t JOIN senses s ON s.id = t.sense_id
+         WHERE t.source = 'gloss' AND (t.entry_id != s.entry_id OR t.sense_label IS NOT NULL
+           OR t.tags IS NOT NULL OR t.target_lang != 'en')",
+        [],
+    );
+    assert_eq!(bad, 0);
+    let null_sense = count(
+        &c,
+        "SELECT count(*) FROM translations WHERE source = 'gloss' AND sense_id IS NULL",
+        [],
+    );
+    assert_eq!(null_sense, 0);
+    // Every non-NULL sense_id belongs to the row's entry.
+    for table in ["translations", "relations"] {
+        let bad = count(
+            &c,
+            &format!(
+                "SELECT count(*) FROM {table} t JOIN senses s ON s.id = t.sense_id
+                 WHERE s.entry_id != t.entry_id"
+            ),
+            [],
+        );
+        assert_eq!(bad, 0, "{table}");
+    }
+}
+
+#[test]
+fn match_breakdown_is_counted() {
+    let s = &corpus().1.counters;
+    let k = |n: &str| {
+        s.get(&format!("en.match.translation_labels.{n}"))
+            .copied()
+            .unwrap_or(0)
+    };
+    assert!(k("exact") > 0);
+    assert!(k("confident") > 0);
+    assert_eq!(k("order_filled"), 1); // dog: "animal"
+    let labels = count(
+        &db(),
+        "SELECT count(*) FROM (SELECT DISTINCT entry_id, sense_label FROM translations
+         WHERE source = 'wikt-translations' AND sense_label IS NOT NULL)",
+        [],
+    );
+    // Every distinct label of an entry was matched once (the sense-level one is not counted).
+    let total =
+        k("exact") + k("confident") + k("order_filled") + k("single_sense") + k("unmatched");
+    assert_eq!(total as i64, labels - 1);
+}
+
+#[test]
+fn english_sample_view() {
+    let path = &corpus().0;
+    let dog = importer::sample::sample_lang(path, "dog", "en").unwrap();
+    assert!(dog.starts_with("dog (noun, etymology 1)  /dɒɡ/"), "{dog}");
+    assert!(
+        dog.contains("es: perro [masculine] ‹animal›, chucho [colloquial masculine] ‹animal›"),
+        "{dog}"
+    );
+    assert!(dog.contains("synonyms (oewn):"), "{dog}");
+    assert!(dog.contains("syn (wikt): pooch ‹animal›"), "{dog}");
+    let house = importer::sample::sample_lang(path, "house", "en").unwrap();
+    assert!(
+        house.contains("unmatched translations (es):\n    (no label): hogar [masculine]"),
+        "{house}"
+    );
+    let happy = importer::sample::sample_lang(path, "happy", "en").unwrap();
+    assert!(
+        happy.contains(
+            "antonyms (oewn):\n    enjoying or showing or marked by joy or pleasure: unhappy"
+        ),
+        "{happy}"
+    );
+    // The Spanish view is unchanged and does not show English entries.
+    let once = importer::sample::sample(path, "once").unwrap();
+    assert!(once.contains("(num"), "{once}");
+    assert!(!once.contains("(adv"), "{once}");
+}
+
+#[test]
+fn cancel_while_reading_wordnet_keeps_old_db() {
+    let dir = TempDir::new("cancel-wn");
+    write_lines(&dir, fixture_lines(None));
+    write_oewn(dir.path());
+    std::fs::write(opts(&dir).out, OLD).unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut seen = false;
+    let r = import(
+        &opts(&dir),
+        &mut |p: Progress| {
+            if p.phase == Phase::Wordnet {
+                seen = true;
+                cancel.store(true, Ordering::Relaxed);
+            }
+            assert_ne!(p.phase, Phase::Reading, "kaikki pass started after cancel");
+        },
+        &cancel,
+    );
+    assert!(seen);
+    assert!(matches!(r, Err(Error::Cancelled)), "{r:?}");
+    assert_untouched(&dir);
+}
+
+#[test]
+fn corrupt_wordnet_keeps_old_db() {
+    let dir = TempDir::new("corrupt-wn");
+    write_lines(&dir, fixture_lines(None));
+    let xml = oewn_corpus();
+    // Truncated mid-document: not well-formed.
+    write_xml_gz(&xml[..xml.len() / 2], &dir.path().join(OEWN_FILE)).unwrap();
+    std::fs::write(opts(&dir).out, OLD).unwrap();
+    let r = run(&dir);
+    assert!(matches!(r, Err(Error::Xml { .. })), "{r:?}");
+    assert_untouched(&dir);
+}
+
+// ---------------------------------------------------------------------------------------------
 // Determinism
 // ---------------------------------------------------------------------------------------------
 
 #[test]
 fn two_imports_are_byte_identical() {
-    let lines = fixture_lines(Some((5000, 42)));
+    // 65% of the synthetic entries are English now, so ask for 3x as many to keep the Spanish ones.
+    let lines = fixture_lines(Some((15_000, 42)));
     let a = TempDir::new("det-a");
     let b = TempDir::new("det-b");
     write_lines(&a, lines.clone());
     write_lines(&b, lines);
+    write_oewn(a.path());
+    write_oewn(b.path());
     let sa = run(&a).unwrap();
     let sb = run(&b).unwrap();
     assert_eq!(sa, sb);
     assert!(sa.rows_of("forms") > 1000);
+    // English data from both sources is in it.
+    assert!(sa.counters["translations.wikt-translations"] > 1000);
+    assert!(sa.counters["relations.wikt"] > 1000);
+    assert!(sa.counters["relations.oewn"] > 0);
+    assert!(sa.counters["en.match.translation_labels.confident"] > 0);
     let da = std::fs::read(a.path().join("dict.db")).unwrap();
     let db = std::fs::read(b.path().join("dict.db")).unwrap();
     assert!(da == db, "the two DBs differ");
@@ -768,4 +1159,47 @@ fn success_replaces_old_db_and_removes_stale_tmp() {
         .query_row("PRAGMA journal_mode", [], |r| r.get(0))
         .unwrap();
     assert_ne!(jm, "wal");
+}
+
+#[test]
+fn quotations_are_dropped_usage_examples_kept() {
+    let dir = TempDir::new("quotations");
+    let untyped_with_ref =
+        serde_json::json!({"text": "An old line.", "ref": "1890, Someone, A Book:"});
+    let typed_without_ref = serde_json::json!({"text": "A typed quote.", "type": "quotation"});
+    let en = entry("en", "lantern", "noun")
+        .sense(
+            sense(["A portable light."])
+                .example(example("Bring the lantern.").english("unused"))
+                .example(example("By the lantern's glow…").quotation("1901, A. Author, Night:"))
+                .example(untyped_with_ref.clone())
+                .example(typed_without_ref.clone()),
+        )
+        .translation(fixtures::kaikki::translation("linterna").sense("portable light"))
+        .build();
+    let es = entry("es", "farol", "noun")
+        .sense(
+            sense(["lantern"])
+                .example(example("Enciende el farol.").english("Light the lantern."))
+                .example(example("Bajo el farol…").quotation("1902, Un Autor, Noche:"))
+                .example(untyped_with_ref)
+                .example(typed_without_ref),
+        )
+        .build();
+    write_lines(&dir, vec![to_line(&en), to_line(&es)]);
+    let stats = run(&dir).unwrap();
+    assert_eq!(stats.counters["en.examples.quotation_dropped"], 3);
+    assert_eq!(stats.counters["es.examples.quotation_dropped"], 3);
+    let conn = open(&dir.path().join("dict.db"));
+    assert_eq!(
+        strings(&conn, "SELECT text FROM examples ORDER BY text", []),
+        ["Bring the lantern.", "Enciende el farol."]
+    );
+    // The counters are recorded in meta.
+    for lang in ["en", "es"] {
+        assert_eq!(
+            meta(&conn, &format!("stats.{lang}.examples.quotation_dropped")).as_deref(),
+            Some("3")
+        );
+    }
 }

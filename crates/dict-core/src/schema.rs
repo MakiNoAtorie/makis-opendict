@@ -29,10 +29,15 @@ CREATE TABLE entries(
 CREATE TABLE senses(id INTEGER PRIMARY KEY, entry_id INTEGER NOT NULL, ord INTEGER NOT NULL,
   gloss TEXT NOT NULL, tags TEXT);                         -- tags: space-separated
 CREATE TABLE examples(sense_id INTEGER NOT NULL, ord INTEGER NOT NULL, text TEXT NOT NULL, translation TEXT);
-CREATE TABLE translations(sense_id INTEGER NOT NULL, target_lang TEXT NOT NULL, term TEXT NOT NULL,
-  term_fold TEXT NOT NULL, source TEXT NOT NULL);          -- source: 'gloss' | 'wikt-translations'
+CREATE TABLE translations(entry_id INTEGER NOT NULL,
+  sense_id INTEGER,                                        -- NULL: not matched to a sense
+  sense_label TEXT,                                        -- Wiktionary translation-table label
+  target_lang TEXT NOT NULL, term TEXT NOT NULL, term_fold TEXT NOT NULL,
+  tags TEXT,                                               -- space-separated
+  source TEXT NOT NULL);                                   -- 'gloss' | 'wikt-translations'
 CREATE TABLE forms(form TEXT NOT NULL, form_fold TEXT NOT NULL, entry_id INTEGER NOT NULL, tags TEXT);
 CREATE TABLE relations(entry_id INTEGER NOT NULL, sense_id INTEGER, kind TEXT NOT NULL,  -- 'syn' | 'ant'
+  sense_label TEXT,                                        -- wikt: sense label; oewn: synset definition
   term TEXT NOT NULL, source TEXT NOT NULL);               -- 'oewn' | 'wikt'
 CREATE VIRTUAL TABLE gloss_fts USING fts5(gloss, content='senses', content_rowid='id',
   tokenize='unicode61 remove_diacritics 2');
@@ -46,6 +51,7 @@ macro_rules! indexes_ddl {
 CREATE INDEX entries_lang_fold ON entries(lang, word_fold);
 CREATE INDEX senses_entry ON senses(entry_id, ord);
 CREATE INDEX examples_sense ON examples(sense_id, ord);
+CREATE INDEX translations_entry ON translations(entry_id);
 CREATE INDEX translations_sense ON translations(sense_id);
 CREATE INDEX translations_lang_fold ON translations(target_lang, term_fold);
 CREATE INDEX forms_fold ON forms(form_fold);
@@ -133,7 +139,7 @@ mod tests {
         };
         assert_eq!(count(&conn), 0);
         create_dict_indexes(&conn).unwrap();
-        assert_eq!(count(&conn), 8);
+        assert_eq!(count(&conn), 9);
     }
 
     #[test]
@@ -178,6 +184,66 @@ mod tests {
         assert_eq!(hits("canción"), vec![1]);
         assert_eq!(hits("piedra"), vec![2]);
         assert!(hits("nada").is_empty());
+    }
+
+    /// Column names and NOT NULL flags of a table, in order.
+    fn columns(conn: &Connection, table: &str) -> Vec<(String, bool)> {
+        let mut st = conn
+            .prepare(&format!(
+                "SELECT name, \"notnull\" FROM pragma_table_info('{table}')"
+            ))
+            .unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn translations_and_relations_columns() {
+        let conn = mem();
+        create_dict_schema(&conn).unwrap();
+        let c = |n: &str, nn: bool| (n.to_owned(), nn);
+        assert_eq!(
+            columns(&conn, "translations"),
+            [
+                c("entry_id", true),
+                c("sense_id", false),
+                c("sense_label", false),
+                c("target_lang", true),
+                c("term", true),
+                c("term_fold", true),
+                c("tags", false),
+                c("source", true),
+            ]
+        );
+        assert_eq!(
+            columns(&conn, "relations"),
+            [
+                c("entry_id", true),
+                c("sense_id", false),
+                c("kind", true),
+                c("sense_label", false),
+                c("term", true),
+                c("source", true),
+            ]
+        );
+        create_dict_indexes(&conn).unwrap();
+        let idx: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'translations' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            idx,
+            [
+                "translations_entry",
+                "translations_lang_fold",
+                "translations_sense"
+            ]
+        );
     }
 
     #[test]

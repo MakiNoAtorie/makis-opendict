@@ -28,7 +28,7 @@
 
 use crate::gloss::{gloss_terms, sense_gloss, term_source};
 use crate::kaikki::{RawEntry, RawSense};
-use crate::store::{Counters, ExampleData, SenseData, Store, bump, bump_by};
+use crate::store::{Counters, ExampleData, SenseData, Store, TagInterner, bump, bump_by};
 
 pub(crate) const LANG: &str = "es";
 
@@ -49,8 +49,8 @@ pub(crate) fn handle(entry: RawEntry, store: &mut Store, c: &mut Counters) -> Op
     let mut n_links = 0u64;
     for sense in &entry.senses {
         if !sense.form_of.is_empty() || !sense.alt_of.is_empty() {
-            n_links += add_links(word, pos, sense, store, c);
-        } else if let Some(s) = real_sense(sense, c) {
+            n_links += add_links(LANG, word, pos, sense, store, c);
+        } else if let Some(s) = real_sense(LANG, sense, true, &mut store.tags, c) {
             real.push(s);
         } else {
             bump(c, "es.senses.no_gloss");
@@ -72,21 +72,40 @@ pub(crate) fn handle(entry: RawEntry, store: &mut Store, c: &mut Counters) -> Op
     }
     e.senses.extend(real);
 
+    add_forms(LANG, idx, &entry, store, c);
+    None
+}
+
+/// Adds the `forms` rows of a headword entry, skipping junk (see the module docs).
+pub(crate) fn add_forms(
+    lang: &'static str,
+    idx: u32,
+    entry: &RawEntry,
+    store: &mut Store,
+    c: &mut Counters,
+) {
     for f in &entry.forms {
         if let Some(reason) = junk_reason(&f.form, &f.tags) {
-            bump(c, &format!("es.forms.junk.{reason}"));
+            bump(c, &format!("{lang}.forms.junk.{reason}"));
             continue;
         }
         let tags = store
             .tags
             .intern(&join_tags(f.tags.iter().map(String::as_str)));
         store.add_form(idx, f.form.trim(), tags);
-        bump(c, "es.forms.from_forms_array");
+        bump(c, &format!("{lang}.forms.from_forms_array"));
     }
-    None
 }
 
-fn add_links(word: &str, pos: &str, sense: &RawSense, store: &mut Store, c: &mut Counters) -> u64 {
+/// Adds the form→lemma links of a `form_of`/`alt_of` sense. Returns how many.
+pub(crate) fn add_links(
+    lang: &'static str,
+    word: &str,
+    pos: &str,
+    sense: &RawSense,
+    store: &mut Store,
+    c: &mut Counters,
+) -> u64 {
     let tags = join_tags(
         sense
             .tags
@@ -99,27 +118,39 @@ fn add_links(word: &str, pos: &str, sense: &RawSense, store: &mut Store, c: &mut
     for target in sense.form_of.iter().chain(&sense.alt_of) {
         let lemma = target.word.trim();
         if lemma.is_empty() {
-            bump(c, "es.links.no_target");
+            bump(c, &format!("{lang}.links.no_target"));
             continue;
         }
         if lemma == word {
-            bump(c, "es.links.self");
+            bump(c, &format!("{lang}.links.self"));
             continue;
         }
-        store.add_link(LANG, word, lemma, pos, tags);
-        bump(c, "es.links.total");
+        store.add_link(lang, word, lemma, pos, tags);
+        bump(c, &format!("{lang}.links.total"));
         n += 1;
     }
     n
 }
 
-fn real_sense(sense: &RawSense, c: &mut Counters) -> Option<SenseData> {
+/// A real sense: gloss, tags, examples and (if `gloss_terms` is set, for Spanish) the English
+/// terms of the gloss. For English senses the full parent + child text is kept for matching.
+pub(crate) fn real_sense(
+    lang: &'static str,
+    sense: &RawSense,
+    with_terms: bool,
+    tag_ids: &mut TagInterner,
+    c: &mut Counters,
+) -> Option<SenseData> {
     let gloss = sense_gloss(&sense.glosses)?;
     let tags = join_tags(sense.tags.iter().map(String::as_str));
     let mut examples = Vec::with_capacity(sense.examples.len());
     for ex in &sense.examples {
+        if ex.is_quotation() {
+            bump(c, &format!("{lang}.examples.quotation_dropped"));
+            continue;
+        }
         let Some(text) = ex.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) else {
-            bump(c, "es.examples.no_text");
+            bump(c, &format!("{lang}.examples.no_text"));
             continue;
         };
         let translation = [&ex.translation, &ex.english]
@@ -132,22 +163,39 @@ fn real_sense(sense: &RawSense, c: &mut Counters) -> Option<SenseData> {
             translation: translation.map(Into::into),
         });
     }
-    let terms = term_source(&sense.glosses)
-        .map(gloss_terms)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(t, f)| (t.into_boxed_str(), f.into_boxed_str()))
-        .collect();
+    let terms = if with_terms {
+        term_source(&sense.glosses)
+            .map(gloss_terms)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(t, f)| (t.into_boxed_str(), f.into_boxed_str()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let match_text = if with_terms {
+        None
+    } else {
+        let full = sense
+            .glosses
+            .iter()
+            .map(|g| g.trim())
+            .filter(|g| !g.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        (full != gloss).then(|| full.into_boxed_str())
+    };
     Some(SenseData {
         gloss: gloss.into(),
-        tags: (!tags.is_empty()).then(|| tags.into_boxed_str()),
+        tags: tag_ids.intern(&tags),
         examples,
         terms,
+        match_text,
     })
 }
 
 /// The first `sounds[].ipa` starting with `/` (phonemic), else the first `ipa`, else `None`.
-fn pick_ipa(entry: &RawEntry) -> Option<&str> {
+pub(crate) fn pick_ipa(entry: &RawEntry) -> Option<&str> {
     let mut ipas = entry
         .sounds
         .iter()
@@ -159,7 +207,7 @@ fn pick_ipa(entry: &RawEntry) -> Option<&str> {
 }
 
 /// Sorted, deduplicated, space-joined tags (sorting makes forms dedupe independent of order).
-fn join_tags<'a>(tags: impl Iterator<Item = &'a str>) -> String {
+pub(crate) fn join_tags<'a>(tags: impl Iterator<Item = &'a str>) -> String {
     let mut v: Vec<&str> = tags.map(str::trim).filter(|t| !t.is_empty()).collect();
     v.sort_unstable();
     v.dedup();
@@ -167,7 +215,7 @@ fn join_tags<'a>(tags: impl Iterator<Item = &'a str>) -> String {
 }
 
 /// Why a `forms` row of a headword entry is junk (see the module docs), or `None` to keep it.
-fn junk_reason(form: &str, tags: &[String]) -> Option<&'static str> {
+pub(crate) fn junk_reason(form: &str, tags: &[String]) -> Option<&'static str> {
     if tags.iter().any(|t| META_TAGS.contains(&t.as_str())) {
         return Some("table_meta");
     }
