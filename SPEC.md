@@ -111,7 +111,7 @@ CREATE INDEX ... ON translations(target_lang, term_fold);  -- plus translations(
 CREATE VIRTUAL TABLE gloss_fts USING fts5(gloss, content='senses', content_rowid='id', tokenize='unicode61 remove_diacritics 2');
 
 -- user.db
-history(id INTEGER PRIMARY KEY, query TEXT, direction TEXT, lang TEXT, word TEXT, ts INTEGER);
+history(id INTEGER PRIMARY KEY, query TEXT, direction TEXT, lang TEXT, word TEXT, pos TEXT, ts INTEGER);
 favorites(lang TEXT, word TEXT, pos TEXT, added_ts INTEGER, PRIMARY KEY(lang, word, pos));
 ```
 
@@ -201,7 +201,14 @@ favorites(lang TEXT, word TEXT, pos TEXT, added_ts INTEGER, PRIMARY KEY(lang, wo
    *Spike first:* measure idle memory and cold start of a minimal eframe window (`glow`) with the bundled font loaded, on both OSes. If it is over budget, try `wgpu` or trim the font atlas before building further. *(Done: glow ~120 ms / 102–112 MB, wgpu ~110 ms / 130–139 MB on an M4; glow kept, wgpu dropped, target raised to 120 MB. Results in `bench/results.csv`, harness `cargo xtask gui-bench`.)*
    *Entry view:* clickable words are laid out with `ui.horizontal_wrapped`, one link per word. Long entries are virtualized with `ScrollArea::show_rows` or by laying out only the senses that are visible.
    *Done when:* the cold-start and memory targets are met with the real DB.
-5. **Navigation.** Clickable words, back and forward, history, favorites.
+5. **Navigation.** Clickable words, back and forward, history, favorites, copy the entry as plain text.
+   - `user.db` API: `dict_core::user` (`UserDb`, `WordKey`; `OPENDICT_USER_DB` overrides the path). Migrations use `PRAGMA user_version`. A `user.db` from a newer program version is refused and never modified, and the app then runs with in-memory history and favorites and says so.
+   - Back/forward is an in-memory stack of visited entries, each with its query and direction. Visiting a new entry after going back drops the forward part. Clicking a word in an entry pushes a new visit. Typing in the search box does not push a visit; opening a result does (selecting a result with the mouse or Enter, or the auto-selected first hit once typing pauses for ~500 ms).
+   - History and favorites are panels or lists reachable from the main window. Each item reopens its entry through `Dict::find_entries`. Items whose word is gone after a DB rebuild stay listed, greyed out.
+   *Done when:*
+   - the back/forward, history-cap, duplicate-collapsing and favorites-survive-rebuild cases are covered by tests (the rebuild case uses two fixture DBs with different entry ids)
+   - a corrupt or newer `user.db` never stops the app from starting
+   - the idle memory and cold start targets still hold
 6. **Polish.**
    - Full keyboard use: the search box is always reachable with Ctrl/Cmd+L, ↑/↓ move through results, and Enter opens an entry.
    - A global hotkey shows and focuses the app. The default is Ctrl+Alt+D on Windows and ⌥⌘D on macOS, and it can be changed.

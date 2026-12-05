@@ -7,6 +7,7 @@
 //! - [`Dict::complete`]: prefix autocomplete. [`Dict::lookup`]: ranked lookup in tiers
 //!   (exact, folded, inflected form, prefix, full text). [`Dict::fulltext`]: gloss search.
 //! - [`Dict::entry`]: the full entry for the entry view; [`Entry::to_plain_text`] copies it.
+//! - [`UserDb`]: history and favorites in `user.db`, keyed by [`WordKey`].
 //! - [`describe_tags`] renders grammatical tags as a short English label.
 
 mod dict;
@@ -20,6 +21,7 @@ mod search;
 mod sql;
 mod tags;
 mod types;
+pub mod user;
 
 pub use dict::{Dict, Meta, SourceInfo};
 pub use entry::{
@@ -42,6 +44,10 @@ pub use search::{
 };
 pub use tags::{describe_form_of, describe_tags, merge_tag_sets};
 pub use types::{Direction, EntryId, EntrySummary, Lang};
+pub use user::{
+    Favorite, HISTORY_CAP, HistoryItem, USER_DB_ENV_VAR, USER_DB_FILE_NAME, UserDb, WordKey,
+    user_db_path,
+};
 
 /// Version string of the bundled SQLite library.
 pub fn sqlite_version() -> &'static str {

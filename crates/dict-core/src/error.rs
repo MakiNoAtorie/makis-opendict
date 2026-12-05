@@ -36,4 +36,17 @@ pub enum Error {
     /// rebuild).
     #[error("no entry with id {0}")]
     EntryNotFound(crate::EntryId),
+
+    /// `user.db` was written by a newer version of the program (`PRAGMA user_version` is
+    /// higher than this program knows). It is left untouched.
+    #[error(
+        "{} was written by a newer version of this program (user schema {found}, this program \
+         knows up to {known}); it was not modified",
+        path.display()
+    )]
+    IncompatibleUserDb {
+        path: PathBuf,
+        found: i64,
+        known: i64,
+    },
 }
