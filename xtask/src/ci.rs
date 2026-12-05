@@ -39,8 +39,8 @@ const NETWORK_DENYLIST: &[&str] = &[
     "ehttp",
 ];
 
-/// The one crate allowed to do networking (checkpoint 7). It is pruned from the trees above,
-/// once it exists (`cargo tree --prune` rejects a package that is not in the workspace).
+/// The one crate allowed to do networking (checkpoint 7). Only `app` may depend on it, and
+/// `app`'s tree is checked with it pruned.
 const NETWORK_CRATE: &str = "updater";
 
 struct Step {
@@ -139,33 +139,45 @@ pub fn run(root: &Path) -> Result<()> {
     Ok(())
 }
 
+fn cargo_tree(cargo: &OsStr, root: &Path, pkg: &str, extra: &[&str]) -> Result<String> {
+    let out = Command::new(cargo)
+        .args(["tree", "-p", pkg, "--target", "all", "-e", "normal,build"])
+        .args(extra)
+        .args(["--prefix", "none", "--format", "{p}"])
+        .current_dir(root)
+        .output()
+        .context("failed to run `cargo tree`")?;
+    if !out.status.success() {
+        bail!(
+            "`cargo tree -p {pkg}` failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 fn check_offline(cargo: &OsStr, root: &Path) -> Result<()> {
     let mut violations = Vec::new();
-    let prune: &[&str] = if root
-        .join("crates")
-        .join(NETWORK_CRATE)
-        .join("Cargo.toml")
-        .is_file()
-    {
-        &["--prune", NETWORK_CRATE]
-    } else {
-        &[]
-    };
     for pkg in OFFLINE_PACKAGES {
-        let out = Command::new(cargo)
-            .args(["tree", "-p", pkg, "--target", "all", "-e", "normal,build"])
-            .args(prune)
-            .args(["--prefix", "none", "--format", "{p}"])
-            .current_dir(root)
-            .output()
-            .context("failed to run `cargo tree`")?;
-        if !out.status.success() {
-            bail!(
-                "`cargo tree -p {pkg}` failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        for krate in denied_crates(&String::from_utf8_lossy(&out.stdout), NETWORK_DENYLIST) {
+        let tree = cargo_tree(cargo, root, pkg, &[])?;
+        let names: Vec<&str> = tree
+            .lines()
+            .filter_map(|l| l.split_whitespace().next())
+            .collect();
+        // Only `app` may depend on the network crate (for the in-app update), and its tree is
+        // checked with that crate pruned. Every other package must not depend on it at all.
+        let tree = if names.contains(&NETWORK_CRATE) {
+            if *pkg != "app" {
+                violations.push(format!(
+                    "package `{pkg}` depends on the network crate `{NETWORK_CRATE}`"
+                ));
+                continue;
+            }
+            cargo_tree(cargo, root, pkg, &["--prune", NETWORK_CRATE])?
+        } else {
+            tree
+        };
+        for krate in denied_crates(&tree, NETWORK_DENYLIST) {
             violations.push(format!(
                 "package `{pkg}` depends on networking crate `{krate}`"
             ));

@@ -85,7 +85,7 @@ pub enum Phase {
 }
 
 /// A progress report. Fields not relevant to the phase are 0.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Progress {
     pub phase: Phase,
     pub lines_read: u64,

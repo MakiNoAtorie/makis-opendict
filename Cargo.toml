@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/dict-core", "crates/fixtures", "crates/importer", "crates/dict-cli", "crates/app", "xtask"]
+members = ["crates/dict-core", "crates/fixtures", "crates/importer", "crates/dict-cli", "crates/app", "crates/updater", "xtask"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,6 +13,8 @@ publish = false
 [workspace.dependencies]
 dict-core = { path = "crates/dict-core" }
 fixtures = { path = "crates/fixtures" }
+importer = { path = "crates/importer" }
+updater = { path = "crates/updater" }
 anyhow = "1.0.105"
 thiserror = "2.0.21"
 clap = { version = "4.6.10", features = ["derive"] }
