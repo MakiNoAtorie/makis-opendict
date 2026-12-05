@@ -127,10 +127,12 @@ mod tests {
     }
 
     /// SPEC "retro look": every bundled font covers Spanish, IPA and the Greek letters IPA
-    /// uses. Checked on the installed font alone (no egui default fonts to fall back on).
+    /// uses, plus the symbols the UI draws (direction labels, back/forward, list rows, the
+    /// notice's dismiss button; the favorite toggle is ASCII because no subset has ★/☆).
+    /// Checked on the installed font alone (no egui default fonts to fall back on).
     #[test]
     fn every_font_covers_spanish_and_ipa() {
-        const REQUIRED: &str = "ñüÑÜ¿¡áéíóúÁÉÍÓÚ€ɲʎɾβθðɣʝʃʒŋˈˌːəɪʊɛɔæɑʌ";
+        const REQUIRED: &str = "ñüÑÜ¿¡áéíóúÁÉÍÓÚ€ɲʎɾβθðɣʝʃʒŋˈˌːəɪʊɛɔæɑʌ‹›→←·×";
         for f in &FONTS {
             let ctx = egui::Context::default();
             install(&ctx, f);

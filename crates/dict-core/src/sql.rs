@@ -89,6 +89,12 @@ pub(crate) const TRANSLATIONS: &str = "SELECT sense_id, sense_label, target_lang
 pub(crate) const RELATIONS: &str = "SELECT sense_id, kind, sense_label, term, source \
      FROM relations WHERE entry_id = ?1 ORDER BY rowid";
 
+/// [`crate::Dict::find_entries`]: the entries of a `(lang, word, pos)` key (`?1`, folded
+/// word `?2`, word `?3`, pos `?4`); the folded word drives the `entries(lang, word_fold)` index.
+pub(crate) const FIND_ENTRIES: &str = "SELECT e.id, e.lang, e.word, e.pos, e.etym_no, e.n_senses \
+     FROM entries e WHERE e.lang = ?1 AND e.word_fold = ?2 AND e.word = ?3 AND e.pos = ?4 \
+     ORDER BY e.etym_no, e.id";
+
 /// Every statement above, by name.
 pub(crate) const ALL: &[(&str, &str)] = &[
     ("fold_eq", FOLD_EQ),
@@ -103,4 +109,5 @@ pub(crate) const ALL: &[(&str, &str)] = &[
     ("examples", EXAMPLES),
     ("translations", TRANSLATIONS),
     ("relations", RELATIONS),
+    ("find_entries", FIND_ENTRIES),
 ];

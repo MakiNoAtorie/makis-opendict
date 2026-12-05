@@ -5,11 +5,13 @@
 //!
 //! Env vars:
 //! - `OPENDICT_DB`: the dictionary to open (see `dict_core::locate_db`).
+//! - `OPENDICT_USER_DB`: where history and favorites are kept (default: `user.db` in the
+//!   platform data dir; see `dict_core::user_db_path`).
 //! - `OPENDICT_FONT=dejavu|fixedsys|unifont|cozette|iosevka`: overrides the persisted font.
 //! - `OPENDICT_BENCH=1`: bench mode for `cargo xtask gui-bench` (prints `first-frame`, starts
-//!   from default settings, does not persist anything); `OPENDICT_BENCH_QUERY=<word>` looks
-//!   the word up and shows its first entry before that first frame, in the direction
-//!   `OPENDICT_BENCH_DIR=es-en|en-es|syn` (default ES→EN).
+//!   from default settings, does not persist anything, uses an in-memory `user.db`);
+//!   `OPENDICT_BENCH_QUERY=<word>` looks the word up and shows its first entry before that
+//!   first frame, in the direction `OPENDICT_BENCH_DIR=es-en|en-es|syn` (default ES→EN).
 
 // Release builds on Windows are GUI-subsystem programs: no console window next to the app.
 // (Piped stdout, as `cargo xtask gui-bench` uses, still works.)
@@ -18,10 +20,15 @@
 mod app;
 mod entry_view;
 mod fonts;
+mod lists;
 mod missing_db;
+mod nav;
 mod search;
 mod settings;
+#[cfg(test)]
+mod test_db;
 mod theme;
+mod user;
 
 use eframe::egui;
 

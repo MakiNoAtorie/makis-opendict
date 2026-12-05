@@ -120,7 +120,7 @@ impl Search {
                 self.error = Some(e.to_string());
             }
         }
-        self.selected = self.rows.iter().position(|r| matches!(r, Row::Entry(_)));
+        self.select_first();
         Refresh::Changed
     }
 
@@ -129,6 +129,21 @@ impl Search {
             Some(Row::Entry(r)) => Some(r),
             _ => None,
         }
+    }
+
+    /// Selects the first hit (or nothing if there is none).
+    pub fn select_first(&mut self) {
+        self.selected = self.rows.iter().position(|r| matches!(r, Row::Entry(_)));
+    }
+
+    /// Selects the first row of entry `id` (a primary hit before a reverse one). Returns
+    /// false, and clears the selection, if no row has it.
+    pub fn select_id(&mut self, id: EntryId) -> bool {
+        self.selected = self
+            .rows
+            .iter()
+            .position(|r| matches!(r, Row::Entry(e) if e.id == id));
+        self.selected.is_some()
     }
 
     /// Fills in the snippets of `range` that are still missing.
@@ -235,8 +250,16 @@ fn row_ui(ui: &mut Ui, row: &Row, i: usize, selected: bool, h: f32, pad: f32) ->
             };
             let snippet = r.snippet.as_deref().unwrap_or("");
             let mut child = ui.new_child(UiBuilder::new().max_rect(inner));
-            child.add(egui::Label::new(egui::RichText::new(&r.heading).color(strong)).truncate());
-            child.add(egui::Label::new(egui::RichText::new(snippet).color(weak)).truncate());
+            child.add(
+                egui::Label::new(egui::RichText::new(&r.heading).color(strong))
+                    .selectable(false)
+                    .truncate(),
+            );
+            child.add(
+                egui::Label::new(egui::RichText::new(snippet).color(weak))
+                    .selectable(false)
+                    .truncate(),
+            );
             resp.widget_info(|| {
                 WidgetInfo::selected(
                     accesskit::Role::ListItem,
@@ -330,45 +353,38 @@ mod tests {
 /// fixtures (as in dict-cli's golden tests).
 #[cfg(test)]
 mod fixture_db {
-    use std::path::PathBuf;
-    use std::sync::atomic::AtomicBool;
-
-    use dict_core::{Dict, Direction};
+    use dict_core::{Direction, EntryId};
 
     use super::{Refresh, Row, Search};
     use crate::entry_view::EntryModel;
 
-    /// A temp dir removed on drop (a bin crate has no `CARGO_TARGET_TMPDIR`).
-    struct TempDir(PathBuf);
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+    fn fixture_dict() -> (crate::test_db::TempDir, dict_core::Dict) {
+        crate::test_db::fixture_dict("search-test")
     }
 
-    fn fixture_dict() -> (TempDir, Dict) {
-        let dir =
-            TempDir(std::env::temp_dir().join(format!("app-search-test-{}", std::process::id())));
-        let _ = std::fs::remove_dir_all(&dir.0);
-        std::fs::create_dir_all(&dir.0).unwrap();
-        fixtures::kaikki::write_jsonl_gz(
-            fixtures::kaikki::fixture_lines(None),
-            &dir.0.join("kaikki-es-en.jsonl.gz"),
-        )
-        .unwrap();
-        fixtures::wordnet::write_xml_gz(
-            &fixtures::wordnet::oewn_corpus(),
-            &dir.0.join("english-wordnet-2025.xml.gz"),
-        )
-        .unwrap();
-        let o = importer::ImportOptions {
-            data_dir: dir.0.clone(),
-            out: dir.0.join("dict.db"),
+    /// A click on a row's text (the second row's heading) selects it: the row text must not
+    /// be a selectable label, which would take the click.
+    #[test]
+    fn a_click_on_the_row_text_selects_it() {
+        let (_d, d) = crate::test_db::fixture_dict("search-click");
+        let mut s = Search::new(Direction::EsEn);
+        s.query = "fui".into();
+        s.refresh(&d);
+        assert!(s.rows.len() >= 2, "{:?}", headings(&s));
+        let row_h = {
+            let ctx = eframe::egui::Context::default();
+            let mut h = 0.0;
+            ctx.run_ui(Default::default(), |ui| {
+                h = 2.0 * ui.text_style_height(&eframe::egui::TextStyle::Body) + 6.0;
+            })
+            .drop_without_applying_deltas();
+            h
         };
-        importer::import(&o, &mut |_| {}, &AtomicBool::new(false)).unwrap();
-        let d = Dict::open(&o.out).unwrap();
-        (dir, d)
+        let changed = crate::test_db::click_at(eframe::egui::vec2(10.0, row_h * 1.5), |ui| {
+            s.show_list(ui, &d)
+        });
+        assert!(changed);
+        assert_eq!(s.selected, Some(1));
     }
 
     fn headings(s: &Search) -> Vec<String> {
@@ -422,6 +438,22 @@ mod fixture_db {
         assert!(r.snippet.as_deref().unwrap().starts_with("1. "), "{r:?}");
         let Row::Entry(r) = &s.rows[0] else { panic!() };
         assert!(!r.snippet.as_deref().unwrap().is_empty());
+
+        // Back/forward reselects a row by entry id.
+        let Row::Entry(verb) = &s.rows[1] else {
+            panic!()
+        };
+        let verb = verb.id;
+        assert!(s.select_id(verb));
+        assert_eq!(
+            (s.selected, s.selected_row().map(|r| r.id)),
+            (Some(1), Some(verb))
+        );
+        assert!(!s.select_id(EntryId(-1)));
+        assert!(s.selected.is_none());
+        // A clicked word visits the first hit even when the query did not change.
+        s.select_first();
+        assert_eq!(s.selected, Some(0));
 
         // No hits: nothing selected.
         s.query = "xyzzy".into();

@@ -219,6 +219,10 @@ favorites(lang TEXT, word TEXT, pos TEXT, added_ts INTEGER, PRIMARY KEY(lang, wo
      - Text size: turn off egui's built-in `zoom_with_keyboard`, which scales by any factor and may persist it. Handle Ctrl/Cmd +/− in the app, so pixel fonts keep their grid steps.
      - Pixel fonts on Windows at 125 % scaling: 16 pt becomes 20 px. The grid rule must work in physical pixels, using `pixels_per_point`.
      - Ship the font license texts. OFL and MIT require it: show them in About and put the files in the zip or bundle.
+     - Scripted runs (gui-bench, screenshots, reviews) must not touch the user's real eframe storage. Add a way to turn persistence off or redirect it (e.g. an `OPENDICT_STATE_DIR` env var).
+     - Shortcuts on non-US keyboard layouts: Cmd+[ / Cmd+] were not verified on a Latin American layout, where `[` is not on a base key. Check `Key::OpenBracket` delivery and offer a layout-independent alternative.
+     - On macOS, Alt+←/→ rarely navigates, because the search box usually has focus and text. Revisit the rule.
+     - A valid SQLite file with `user_version` 0 but unrelated tables at the `user.db` path would be migrated in place. Consider refusing a non-empty schema with `user_version` 0.
      - Decide at packaging whether "next to the executable" should also check the folder containing the `.app`, since inside a bundle the executable is in `Contents/MacOS`.
 7. **In-app database update.** An "Update database" button, which is the only way the app ever goes online.
    - The download and kaikki filter code moves from `xtask` into the `updater` crate. `xtask fetch` then calls `updater`.
