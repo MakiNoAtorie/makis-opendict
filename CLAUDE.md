@@ -54,7 +54,7 @@ Agents measure memory and startup time with scripts. The user checks the visual 
 The orchestrator looks at what went wrong: problems the reviewer had to fix, agents that drifted from their brief, briefs that were unclear. It records the fix in **Lessons learned** below and adjusts how it writes briefs. Lessons that turn out to be wrong or stale are corrected or removed.
 
 ## Conventions
-- **Toolchain:** Rust 1.100.1 is pinned in `rust-toolchain.toml`, edition 2024. If `cargo` isn't on PATH in a shell, run `. "$HOME/.cargo/env"`.
+- **Toolchain:** Rust 1.100.1 is pinned in `rust-toolchain.toml`, edition 2024. If `cargo` isn't on PATH, prefix commands with `PATH="$HOME/.cargo/bin:$PATH"` (sourcing `~/.cargo/env` does not work in the agent sandbox).
 - **Dependencies:** versions live only in the root `[workspace.dependencies]`. Crates use `foo = { workspace = true }`. Cargo 1.100 warns about unused dependencies, so add a dep only when code uses it.
 - **Lints:** every crate has `[lints] workspace = true` (`unsafe_code` forbidden, clippy `all` warns, and CI turns warnings into errors).
 - **Errors:** `anyhow` in binaries (`importer`, `dict-cli`, `app`, `xtask`); typed `thiserror` errors in `dict-core`'s public API.
@@ -66,4 +66,6 @@ _(Added by the retrospectives. Keep each lesson to one line: the problem and the
 - An unreachable URL (en-word.net) went into `sources.toml` unverified. Rule: check every external URL with a real request before it goes into config or a brief.
 - The spec changed mid-checkpoint and the running agent didn't learn of it (importer lib+bin). Rule: when SPEC.md changes, message every running agent whose scope it touches.
 - Fetch could leave a manifest describing a file that wasn't there. Rule: briefs for file-writing tools must state the failure invariants (what must hold on crash, error and partial write).
+- Agent worktrees are created from `origin/main`, not from local commits, so they missed the prep commit. Rule: briefs for worktree agents name the base commit and start with `git merge --ff-only <sha>`.
+- The fixture brief left out one quirk from SPEC "Testing" (translations without a `sense`), so the reviewer had to add it. Rule: when a brief covers SPEC-listed test cases, copy the SPEC list into the brief verbatim.
 - `cargo xtask` runs a debug build, which is too slow for multi-GB data. Rule: run real-data jobs with `cargo run --release -p xtask -- ...`.

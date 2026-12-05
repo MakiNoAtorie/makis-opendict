@@ -7,7 +7,7 @@ id = "kaikki-raw"
 name = "Wiktionary (English edition), extracted by kaikki.org / wiktextract"
 url = "https://kaikki.org/dictionary/raw-wiktextract-data.jsonl.gz"
 file = "kaikki-es-en.jsonl.gz"
-# Filtered while streaming: keep lang_code es/en, keep only Spanish translations.
+# Filtered while streaming: keep lang_code es/en, keep only Spanish translations, drop `categories`.
 filter = "kaikki-es-en"
 license = "CC-BY-SA 4.0 + GFDL"
 homepage = "https://kaikki.org/dictionary/rawdata.html"

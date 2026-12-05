@@ -43,7 +43,7 @@ Notes:
 - **Open English WordNet over Princeton WordNet 3.1:** Princeton WordNet is no longer maintained. OEWN is its maintained successor and has the same structure. Princeton's license is BSD-style, not CC-BY-SA, so the v0 note "license notes (CC-BY-SA)" was not right for WordNet either way.
 - **Share-alike:** `dict.db` is a derivative of Wiktionary, so any `dict.db` that is distributed is CC-BY-SA 4.0. The app code keeps its own license.
 - **Why the raw dump:** kaikki's per-language files (`kaikki.org-dictionary-<Lang>.jsonl`) are deprecated and due for removal. The raw dump is the supported format. (kaikki's `es-extract` comes from *Spanish* Wiktionary, so its glosses are in Spanish and it is not usable here.)
-- **Filtered at download time:** the full dump is about 2.9 GB because it covers every language in English Wiktionary. `xtask fetch` streams it (download → gunzip → filter → gzip) and never stores the full dump. Two filters run: it keeps only entries with `lang_code` `es` or `en`, and it removes every translation that is not Spanish (in the top-level `translations` and in each sense's `translations`). Every other field is kept, so later checkpoints can still use it. The result is `data/raw/kaikki-es-en.jsonl.gz`, which is what the importer reads. Once `dict.db` is built, `data/raw/` can be deleted.
+- **Filtered at download time:** the full dump is about 2.9 GB because it covers every language in English Wiktionary. `xtask fetch` streams it (download → gunzip → filter → gzip) and never stores the full dump. Two filters run: it keeps only entries with `lang_code` `es` or `en`, and it removes every translation that is not Spanish (in the top-level `translations` and in each sense's `translations`). It also removes the `categories` lists (top level and per sense), which are Wiktionary maintenance data and are never used. Every other field is kept, so later checkpoints can still use it. The result is `data/raw/kaikki-es-en.jsonl.gz`, which is what the importer reads. Once `dict.db` is built, `data/raw/` can be deleted.
 - **Sources, no pinning:** `data/sources.toml` lists each source's URL, license and attribution. Checksums are not pinned: kaikki serves only mutable "latest" URLs, regenerated about weekly, with no dated archives.
 - **Update step:** `xtask fetch` is the only networked step, and it is run only when someone wants fresh data. It downloads into `data/raw/` and writes `data/raw/manifest.toml`. For each file the manifest records the URL, the download time, the HTTP `Last-Modified`, and the SHA-256 and size of both the upstream bytes and the stored file. For the kaikki dump it also records the number of lines read and kept. The importer runs offline and copies the manifest into `meta`, so the About screen shows exactly which data the DB was built from.
 - **Attribution inside the app:** an "About & Licenses" view with each source, its dump date, its license, and links. This metadata is read from the `meta` table, so it always matches the DB that is loaded.
@@ -55,6 +55,7 @@ Cargo workspace:
 ```
 crates/
   dict-core/   schema, migrations, text folding, query API (no UI, no network)
+  fixtures/    generators for test fixtures (kaikki JSONL, WN-LMF); test-only, never shipped
   importer/    CLI: raw dumps -> dict.db
   dict-cli/    CLI query tool (checkpoint 3); also the target of the benchmarks
   updater/     the only networked crate: download + streaming filter (checkpoint 7)
@@ -75,25 +76,30 @@ data/
 - **Schema versioning:** `meta.schema_version` is an integer. The app refuses an incompatible DB and says so clearly.
 - **User DB:** `user.db` lives in the platform config/data dir. It is opened read-write and keeps its own migrations.
 
-## Schema (draft)
+## Schema
+
+The authoritative DDL is `dict_core::schema` (`DICT_TABLES` + `DICT_INDEXES`). This is a summary.
 
 ```sql
 -- dict.db
 meta(key TEXT PRIMARY KEY, value TEXT);              -- schema_version, sources, dump dates, stats
 entries(id INTEGER PRIMARY KEY, lang TEXT,           -- 'es' | 'en'
         word TEXT, word_fold TEXT, pos TEXT,
-        etym_no INTEGER, ipa TEXT);
-senses(id INTEGER PRIMARY KEY, entry_id INT, ord INT, gloss TEXT, tags TEXT);
-examples(sense_id INT, text TEXT, translation TEXT);
+        etym_no INTEGER NOT NULL DEFAULT 0,           -- 0 = no etymology number
+        ipa TEXT, n_senses INTEGER);                  -- n_senses: ranking tiebreak
+senses(id INTEGER PRIMARY KEY, entry_id INT, ord INT, gloss TEXT, tags TEXT);  -- tags space-separated
+examples(sense_id INT, ord INT, text TEXT, translation TEXT);
 translations(sense_id INT, target_lang TEXT, term TEXT, term_fold TEXT, source TEXT);
                                                      -- source: 'gloss' | 'wikt-translations'
 forms(form TEXT, form_fold TEXT, entry_id INT, tags TEXT);  -- inflection -> lemma entry
 relations(entry_id INT, sense_id INT NULL, kind TEXT,       -- 'syn' | 'ant'
           term TEXT, source TEXT);                          -- 'oewn' | 'wikt'
+-- text columns are NOT NULL except ipa, tags, examples.translation, relations.sense_id; meta is WITHOUT ROWID
 CREATE INDEX ... ON entries(lang, word_fold);
-CREATE INDEX ... ON forms(form_fold);
-CREATE INDEX ... ON translations(target_lang, term_fold);
-CREATE VIRTUAL TABLE gloss_fts USING fts5(gloss, content='senses', tokenize='unicode61 remove_diacritics 2');
+CREATE INDEX ... ON forms(form_fold);  -- plus forms(entry_id)
+CREATE INDEX ... ON translations(target_lang, term_fold);  -- plus translations(sense_id)
+-- plus senses(entry_id, ord), examples(sense_id, ord), relations(entry_id)
+CREATE VIRTUAL TABLE gloss_fts USING fts5(gloss, content='senses', content_rowid='id', tokenize='unicode61 remove_diacritics 2');
 
 -- user.db
 history(id INTEGER PRIMARY KEY, query TEXT, direction TEXT, lang TEXT, word TEXT, ts INTEGER);
@@ -117,7 +123,8 @@ favorites(lang TEXT, word TEXT, pos TEXT, added_ts INTEGER, PRIMARY KEY(lang, wo
 - **Lemma resolution:** this needs both kaikki mechanisms:
   - the `forms` arrays on lemma entries
   - entries whose senses are `form_of`/`alt_of`. For example, `fui` → `ir` and `ser`.
-  Form-only entries are not shown as headwords; they only feed `forms`. An ambiguous form shows every lemma, each labelled with the tags of the form (e.g. "1st pers. sing. preterite of").
+  Form-only entries are not shown as headwords; they only feed `forms`.
+  - Chains are followed: about 7% of `form_of` links point at a word that is itself only a form (`notados` → `notado` → `notar`). The importer resolves these transitively, up to 3 hops, and keeps the tags of the original form (checkpoint 3). An ambiguous form shows every lemma, each labelled with the tags of the form (e.g. "1st pers. sing. preterite of").
 - **EN→ES:**
   - The primary source is the `translations` field of English entries, filtered to Spanish (`code == "es"`). Each translation is attached to its sense by the `sense` gloss text.
   - The secondary source is the reverse index of ES→EN glosses (`source='gloss'`). It is shown below the primary results with less emphasis.
@@ -153,9 +160,9 @@ favorites(lang TEXT, word TEXT, pos TEXT, added_ts INTEGER, PRIMARY KEY(lang, wo
      - a Windows cross-check: `cargo clippy --target x86_64-pc-windows-gnu`. This needs `mingw-w64` for the bundled SQLite C build. It catches Windows-only compile errors but does not run anything.
    - Behavior on Windows is checked by hand on a Windows machine at GUI milestones.
    *Done when:* `cargo xtask ci` passes, including the Windows cross-check, and `xtask fetch` downloads the dumps and records their SHA-256 and metadata in `data/raw/manifest.toml`.
-1. **Importer: ES→EN.** Stream-parse the Spanish (`lang_code == "es"`) entries of the raw dump into entries, senses, examples, forms, and gloss translations.
+1. **Importer: ES→EN.** Stream-parse the Spanish (`lang_code == "es"`) entries of the raw dump into entries, senses, examples, forms, and gloss translations. Folding (`dict_core::fold`) is built here, because the importer needs it for `word_fold`/`form_fold`.
    *Done when:*
-   - the row counts are within the expected range and are logged to `meta`
+   - the row counts are within the expected range and are logged to `meta`. Ranges, from the 2026-10-30 dump (814k Spanish lines, 85% of them form-only): `es` entries 100k–135k, senses 120k–180k, examples 15k–30k, forms 1.5M–2.6M (1.67M usable lemma `forms` rows plus 731k `form_of`/`alt_of` links, before deduplication)
    - `importer --sample canción` prints the entry
    - `fui` resolves to `ir` and `ser`
    - the full import takes under 10 minutes on a dev machine
@@ -178,6 +185,7 @@ favorites(lang TEXT, word TEXT, pos TEXT, added_ts INTEGER, PRIMARY KEY(lang, wo
 7. **In-app database update.** An "Update database" button, which is the only way the app ever goes online.
    - The download and kaikki filter code moves from `xtask` into the `updater` crate. `xtask fetch` then calls `updater`.
    - The button asks for confirmation and shows the download size (about 3 GB) and the expected time. The update then runs in the background with progress and can be cancelled: download → filter → import into `dict.db.tmp` in the platform data dir → atomic swap → reopen. The old DB stays in use until the swap. A failure or cancel leaves it untouched.
+   - On Windows, a rename over a `dict.db` that is still open fails. The app must close its connection before the swap and retry or reopen after it.
    - The downloaded dump is not kept: it is filtered while streaming, and the filtered file is deleted after the import.
    *Done when:* the update completes on macOS and Windows with the real sources, peak RSS during the update is under 1 GB, a cancel at any stage leaves the old DB working, and the offline CI check still passes (`updater` pruned).
 

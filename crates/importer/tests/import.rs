@@ -1,0 +1,771 @@
+//! End-to-end imports against generated fixtures (`fixtures::kaikki`).
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use fixtures::kaikki::{entry, fixture_lines, sense, to_line, write_jsonl_gz};
+use importer::{Error, ImportOptions, ImportStats, Phase, Progress, import, tmp_path};
+use rusqlite::{Connection, OpenFlags};
+
+const KAIKKI_FILE: &str = "kaikki-es-en.jsonl.gz";
+
+/// A temp directory removed on drop.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "importer-test-{}-{tag}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn opts(dir: &TempDir) -> ImportOptions {
+    ImportOptions {
+        data_dir: dir.path().to_owned(),
+        out: dir.path().join("dict.db"),
+    }
+}
+
+fn write_lines(dir: &TempDir, lines: Vec<String>) {
+    write_jsonl_gz(lines, &dir.path().join(KAIKKI_FILE)).unwrap();
+}
+
+fn run(dir: &TempDir) -> Result<ImportStats, Error> {
+    import(&opts(dir), &mut |_| {}, &AtomicBool::new(false))
+}
+
+fn open(path: &Path) -> Connection {
+    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
+}
+
+/// The corpus (with noise) imported once and shared by the read-only tests.
+fn corpus() -> &'static (PathBuf, ImportStats) {
+    static DB: OnceLock<(PathBuf, ImportStats)> = OnceLock::new();
+    DB.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("importer-test-{}-corpus", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_jsonl_gz(fixture_lines(None), &dir.join(KAIKKI_FILE)).unwrap();
+        let o = ImportOptions {
+            data_dir: dir.clone(),
+            out: dir.join("dict.db"),
+        };
+        let stats = import(&o, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        (o.out, stats)
+    })
+}
+
+fn db() -> Connection {
+    open(&corpus().0)
+}
+
+fn strings(conn: &Connection, sql: &str, p: impl rusqlite::Params) -> Vec<String> {
+    let mut st = conn.prepare(sql).unwrap();
+    st.query_map(p, |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// `word [pos] tags` of each lemma the form links to, sorted.
+fn lemmas(conn: &Connection, form: &str) -> Vec<String> {
+    let mut v = strings(
+        conn,
+        "SELECT e.word || ' [' || e.pos || '] ' || coalesce(f.tags, '') FROM forms f
+         JOIN entries e ON e.id = f.entry_id WHERE f.form = ?1",
+        [form],
+    );
+    v.sort();
+    v
+}
+
+fn lemma_words(conn: &Connection, form: &str) -> Vec<String> {
+    let mut v = strings(
+        conn,
+        "SELECT DISTINCT e.word || ' ' || e.pos FROM forms f JOIN entries e ON e.id = f.entry_id
+         WHERE f.form = ?1",
+        [form],
+    );
+    v.sort();
+    v
+}
+
+fn count(conn: &Connection, sql: &str, p: impl rusqlite::Params) -> i64 {
+    conn.query_row(sql, p, |r| r.get(0)).unwrap()
+}
+
+fn entry_keys(conn: &Connection, word: &str) -> Vec<String> {
+    strings(
+        conn,
+        "SELECT pos || ' ' || etym_no FROM entries WHERE lang = 'es' AND word = ?1 ORDER BY id",
+        [word],
+    )
+}
+
+fn glosses(conn: &Connection, word: &str, pos: &str) -> Vec<String> {
+    strings(
+        conn,
+        "SELECT s.gloss FROM senses s JOIN entries e ON e.id = s.entry_id
+         WHERE e.word = ?1 AND e.pos = ?2 ORDER BY s.ord",
+        [word, pos],
+    )
+}
+
+fn meta(conn: &Connection, key: &str) -> Option<String> {
+    conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+        .ok()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lemma resolution
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn fui_resolves_to_ir_and_ser_with_tags() {
+    let c = db();
+    // Same pos (verb) preferred: the `ser` noun is not a target.
+    assert_eq!(lemma_words(&c, "fui"), ["ir verb", "ser verb"]);
+    let l = lemmas(&c, "fui");
+    // From the form_of senses (tags minus `form-of`) and from the lemmas' `forms` arrays.
+    assert!(
+        l.contains(&"ir [verb] first-person indicative preterite".to_owned()),
+        "{l:?}"
+    );
+    assert!(
+        l.contains(&"ser [verb] first-person indicative preterite".to_owned()),
+        "{l:?}"
+    );
+    assert!(
+        l.contains(&"ir [verb] first-person preterite singular".to_owned()),
+        "{l:?}"
+    );
+    assert!(!l.iter().any(|t| t.contains("form-of")));
+    // Form-only entries are not headwords.
+    assert!(entry_keys(&c, "fui").is_empty());
+}
+
+#[test]
+fn cantamos_two_links_same_lemma_different_tags() {
+    let c = db();
+    assert_eq!(
+        lemmas(&c, "cantamos"),
+        [
+            "cantar [verb] first-person indicative plural present",
+            "cantar [verb] first-person indicative plural preterite",
+        ]
+    );
+}
+
+#[test]
+fn plural_and_alt_of_links() {
+    let c = db();
+    assert_eq!(
+        lemmas(&c, "canciones"),
+        ["canción [noun] feminine plural", "canción [noun] plural"]
+    );
+    assert_eq!(lemmas(&c, "cancion"), ["canción [noun] misspelling"]);
+    assert_eq!(lemma_words(&c, "may"), ["mayo noun"]);
+    assert_eq!(lemma_words(&c, "años"), ["año noun"]);
+    assert_eq!(lemma_words(&c, "anos"), ["ano noun"]);
+    // The form_fold index sees both.
+    let both = strings(
+        &c,
+        "SELECT DISTINCT form FROM forms WHERE form_fold = 'anos' ORDER BY form",
+        [],
+    );
+    assert_eq!(both, ["anos", "años"]);
+}
+
+#[test]
+fn unresolved_lemmas_are_counted() {
+    let (_, stats) = corpus();
+    // asconder → esconder, abdominales → abdominal, os → vosotros (x2), banco → bancar.
+    assert_eq!(stats.counters["es.links.unresolved_lemma"], 5);
+    assert!(lemmas(&db(), "asconder").is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Entries
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn multiple_etymologies_are_separate_entries() {
+    let c = db();
+    assert_eq!(entry_keys(&c, "once"), ["noun 2", "num 1"]);
+    assert_eq!(entry_keys(&c, "banco"), ["noun 1"]);
+    assert_eq!(entry_keys(&c, "casa"), ["noun 1"]);
+    assert_eq!(entry_keys(&c, "canto"), ["noun 1"]);
+    // The etymology-2 form-only entries became links.
+    assert_eq!(lemma_words(&c, "casa"), ["casar verb"]);
+    assert_eq!(lemma_words(&c, "canto"), ["cantar verb"]);
+    assert_eq!(glosses(&c, "banco", "noun").len(), 3);
+}
+
+#[test]
+fn ano_and_año_stay_separate() {
+    let c = db();
+    let rows = strings(
+        &c,
+        "SELECT word FROM entries WHERE word_fold = 'ano' ORDER BY id",
+        [],
+    );
+    assert_eq!(rows, ["ano", "año"]);
+    assert_eq!(glosses(&c, "ano", "noun"), ["anus"]);
+    assert_eq!(glosses(&c, "año", "noun")[0], "year (period of 365 days)");
+}
+
+#[test]
+fn duplicate_entries_are_merged() {
+    let c = db();
+    assert_eq!(entry_keys(&c, "llama"), ["noun 1"]);
+    assert_eq!(
+        glosses(&c, "llama", "noun"),
+        ["flame", "llama (South American animal)"]
+    );
+    assert_eq!(
+        count(&c, "SELECT n_senses FROM entries WHERE word = 'llama'", []),
+        2
+    );
+    assert_eq!(lemmas(&c, "llamas"), ["llama [noun] plural"]);
+    assert_eq!(corpus().1.counters["es.duplicates_merged"], 1);
+}
+
+#[test]
+fn entries_without_senses_or_glosses() {
+    let c = db();
+    assert!(entry_keys(&c, "fantasma").is_empty());
+    assert!(entry_keys(&c, "angular").is_empty());
+    // seco: the no-gloss sense is dropped, the real one kept.
+    assert_eq!(glosses(&c, "seco", "noun"), ["dry land"]);
+    let (_, stats) = corpus();
+    assert_eq!(stats.skipped["es.no_usable_senses"], 2);
+    assert_eq!(stats.counters["es.senses.no_gloss"], 2);
+}
+
+#[test]
+fn mixed_entries_keep_real_senses_and_link_the_rest() {
+    let c = db();
+    assert_eq!(
+        glosses(&c, "abdominales", "noun"),
+        ["series of abdominal exercises"]
+    );
+    assert_eq!(glosses(&c, "os", "pron"), ["yourselves"]);
+    assert_eq!(entry_keys(&c, "os"), ["pron 2"]);
+    assert_eq!(
+        count(&c, "SELECT n_senses FROM entries WHERE word = 'os'", []),
+        1
+    );
+}
+
+#[test]
+fn junk_forms_are_skipped() {
+    let c = db();
+    for junk in ["no-table-tags", "es-conj", "es-verb-ar", "-"] {
+        assert_eq!(
+            count(&c, "SELECT count(*) FROM forms WHERE form = ?1", [junk]),
+            0,
+            "{junk}"
+        );
+    }
+    assert_eq!(
+        count(
+            &c,
+            "SELECT count(*) FROM forms WHERE tags IS NULL OR tags = ''",
+            []
+        ),
+        0
+    );
+    let s = &corpus().1.counters;
+    assert!(s["es.forms.junk.table_meta"] > 0);
+    assert!(s["es.forms.junk.placeholder"] > 0);
+    // Real forms are there, deduplicated on (form, entry_id, tags).
+    assert_eq!(
+        lemmas(&c, "voy"),
+        ["ir [verb] first-person present singular"]
+    );
+    let dups = count(
+        &c,
+        "SELECT count(*) FROM (SELECT form, entry_id, tags FROM forms
+         GROUP BY form, entry_id, tags HAVING count(*) > 1)",
+        [],
+    );
+    assert_eq!(dups, 0);
+}
+
+#[test]
+fn unknown_fields_are_ignored() {
+    let c = db();
+    assert_eq!(glosses(&c, "perro", "noun"), ["dog; hound", "scoundrel"]);
+    let ex = strings(
+        &c,
+        "SELECT x.text || ' | ' || x.translation FROM examples x JOIN senses s ON s.id = x.sense_id
+         JOIN entries e ON e.id = s.entry_id WHERE e.word = 'perro'",
+        [],
+    );
+    assert_eq!(ex, ["El perro ladra. | The dog barks."]);
+}
+
+#[test]
+fn fields_ipa_tags_examples() {
+    let c = db();
+    let ipa = |w: &str| -> Option<String> {
+        c.query_row("SELECT ipa FROM entries WHERE word = ?1", [w], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(ipa("canción").as_deref(), Some("/kanˈθjon/"));
+    assert_eq!(ipa("ir").as_deref(), Some("/iɾ/"));
+    assert_eq!(ipa("hola"), None);
+    let tags = strings(
+        &c,
+        "SELECT coalesce(s.tags, '') FROM senses s JOIN entries e ON e.id = s.entry_id
+         WHERE e.word = 'cantar' AND e.pos = 'verb' ORDER BY s.ord",
+        [],
+    );
+    assert_eq!(tags, ["intransitive transitive", "colloquial"]);
+    // Subsense: the child gloss is stored.
+    assert_eq!(
+        glosses(&c, "ir", "verb")[1],
+        "used to express the near future"
+    );
+    // translation falls back to `english`/`translation`; NULL when absent.
+    let hola: Option<String> = c
+        .query_row(
+            "SELECT x.translation FROM examples x JOIN senses s ON s.id = x.sense_id
+             JOIN entries e ON e.id = s.entry_id WHERE e.word = 'hola'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(hola.as_deref(), Some("Hello, friends!"));
+    let cantar: Vec<(i64, Option<String>)> = {
+        let mut st = c
+            .prepare(
+                "SELECT x.ord, x.translation FROM examples x JOIN senses s ON s.id = x.sense_id
+                 JOIN entries e ON e.id = s.entry_id WHERE e.word = 'cantar' AND e.pos = 'verb'
+                 ORDER BY x.ord",
+            )
+            .unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(cantar.len(), 2);
+    assert_eq!((cantar[0].0, cantar[1].0), (0, 1));
+    assert_eq!(cantar[1].1, None);
+}
+
+#[test]
+fn gloss_translations() {
+    let c = db();
+    let terms = |w: &str, ord: i64| {
+        strings(
+            &c,
+            "SELECT t.term || '/' || t.term_fold FROM translations t JOIN senses s ON s.id = t.sense_id
+             JOIN entries e ON e.id = s.entry_id
+             WHERE e.word = ?1 AND s.ord = ?2 AND t.source = 'gloss' AND t.target_lang = 'en'
+             ORDER BY t.rowid",
+            rusqlite::params![w, ord],
+        )
+    };
+    assert_eq!(terms("perro", 0), ["dog/dog", "hound/hound"]);
+    assert_eq!(terms("año", 0), ["year/year"]);
+    assert_eq!(terms("hablar", 0), ["speak/speak", "talk/talk"]);
+    assert_eq!(terms("ir", 0), ["go/go"]);
+    assert_eq!(terms("mayo", 0), ["May/may"]);
+    // Reverse lookup by fold.
+    let words = strings(
+        &c,
+        "SELECT DISTINCT e.word FROM translations t JOIN senses s ON s.id = t.sense_id
+         JOIN entries e ON e.id = s.entry_id WHERE t.target_lang = 'en' AND t.term_fold = 'song'
+         ORDER BY e.word",
+        [],
+    );
+    assert_eq!(words, ["canción", "canto"]);
+}
+
+#[test]
+fn ids_follow_sorted_order() {
+    let c = db();
+    let rows = strings(
+        &c,
+        "SELECT word_fold || '|' || word || '|' || pos || '|' || etym_no FROM entries ORDER BY id",
+        [],
+    );
+    let mut sorted = rows.clone();
+    sorted.sort_by(|a, b| {
+        let k = |s: &str| {
+            let p: Vec<String> = s.split('|').map(str::to_owned).collect();
+            (
+                p[0].clone(),
+                p[1].clone(),
+                p[2].clone(),
+                p[3].parse::<i64>().unwrap(),
+            )
+        };
+        k(a).cmp(&k(b))
+    });
+    assert_eq!(rows, sorted);
+    let first: i64 = count(&c, "SELECT min(id) FROM entries", []);
+    assert_eq!(first, 1);
+    // Senses follow entry order.
+    let senses = strings(
+        &c,
+        "SELECT entry_id || ':' || ord FROM senses ORDER BY id",
+        [],
+    );
+    let mut s2 = senses.clone();
+    s2.sort_by_key(|s| {
+        let (a, b) = s.split_once(':').unwrap();
+        (a.parse::<i64>().unwrap(), b.parse::<i64>().unwrap())
+    });
+    assert_eq!(senses, s2);
+}
+
+#[test]
+fn fts_is_built() {
+    let c = db();
+    let words = strings(
+        &c,
+        "SELECT e.word FROM gloss_fts JOIN senses s ON s.id = gloss_fts.rowid
+         JOIN entries e ON e.id = s.entry_id WHERE gloss_fts MATCH 'penguin'",
+        [],
+    );
+    assert_eq!(words, ["pingüino"]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stats and meta
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn noise_lines_are_counted_by_reason() {
+    let (_, s) = corpus();
+    assert_eq!(s.skipped["parse_error"], 1);
+    assert_eq!(s.skipped["empty_line"], 1);
+    assert_eq!(s.skipped["unhandled_lang"], 4); // fr + 3 en
+    assert_eq!(s.lines_read as usize, fixture_lines(None).len());
+}
+
+#[test]
+fn meta_contents() {
+    let c = db();
+    let (_, s) = corpus();
+    assert_eq!(meta(&c, "schema_version").as_deref(), Some("1"));
+    for t in ["entries", "senses", "examples", "translations", "forms"] {
+        let n = count(&c, &format!("SELECT count(*) FROM {t}"), []);
+        assert_eq!(meta(&c, &format!("stats.{t}")), Some(n.to_string()), "{t}");
+        assert_eq!(s.rows_of(t), n as u64);
+        assert!(n > 0, "{t}");
+    }
+    assert_eq!(meta(&c, "stats.relations").as_deref(), Some("0"));
+    assert_eq!(meta(&c, "stats.lines_read"), Some(s.lines_read.to_string()));
+    assert_eq!(meta(&c, "stats.skipped.parse_error").as_deref(), Some("1"));
+    assert_eq!(
+        meta(&c, "stats.es.links.unresolved_lemma").as_deref(),
+        Some("5")
+    );
+    assert_eq!(
+        meta(&c, "source.kaikki-raw.license").as_deref(),
+        Some("CC-BY-SA 4.0 + GFDL")
+    );
+    for f in ["name", "url", "homepage", "attribution"] {
+        assert!(meta(&c, &format!("source.kaikki-raw.{f}")).is_some(), "{f}");
+    }
+    assert_eq!(
+        meta(&c, "source.kaikki-raw.manifest").as_deref(),
+        Some("missing")
+    );
+    // No timestamps/durations of the import itself.
+    let keys = strings(&c, "SELECT key FROM meta", []);
+    assert!(
+        !keys
+            .iter()
+            .any(|k| k.contains("time") || k.contains("duration")),
+        "{keys:?}"
+    );
+}
+
+#[test]
+fn manifest_fields_are_copied() {
+    let dir = TempDir::new("manifest");
+    write_lines(&dir, fixture_lines(None));
+    std::fs::write(
+        dir.path().join("manifest.toml"),
+        r#"
+[[file]]
+id = "kaikki-raw"
+url = "/local/raw.jsonl.gz"
+file = "kaikki-es-en.jsonl.gz"
+fetched_at_unix = 1796471229
+last_modified = "Fri, 30 Oct 2026 20:48:24 GMT"
+upstream_sha256 = "aa"
+upstream_bytes = 10
+sha256 = "bb"
+bytes = 5
+lines_kept = 7
+
+[[file]]
+id = "oewn"
+url = "https://example.com/oewn"
+file = "english-wordnet-2025.xml.gz"
+fetched_at_unix = 1
+upstream_sha256 = "cc"
+upstream_bytes = 1
+sha256 = "cc"
+bytes = 1
+"#,
+    )
+    .unwrap();
+    run(&dir).unwrap();
+    let c = open(&dir.path().join("dict.db"));
+    let m = |k: &str| meta(&c, &format!("source.kaikki-raw.{k}"));
+    assert_eq!(m("manifest").as_deref(), Some("present"));
+    assert_eq!(m("sha256").as_deref(), Some("bb"));
+    assert_eq!(m("upstream_sha256").as_deref(), Some("aa"));
+    assert_eq!(m("fetched_at_unix").as_deref(), Some("1796471229"));
+    assert_eq!(
+        m("last_modified").as_deref(),
+        Some("Fri, 30 Oct 2026 20:48:24 GMT")
+    );
+    assert_eq!(m("lines_kept").as_deref(), Some("7"));
+    assert_eq!(m("fetched_url").as_deref(), Some("/local/raw.jsonl.gz"));
+    assert_eq!(
+        m("url").as_deref(),
+        Some("https://kaikki.org/dictionary/raw-wiktextract-data.jsonl.gz")
+    );
+    // OEWN is not imported yet (checkpoint 2), so it is not credited.
+    assert!(meta(&c, "source.oewn.sha256").is_none());
+}
+
+#[test]
+fn corrupt_manifest_is_an_error() {
+    let dir = TempDir::new("badmanifest");
+    write_lines(&dir, fixture_lines(None));
+    std::fs::write(dir.path().join("manifest.toml"), "[[file]\nid=").unwrap();
+    assert!(matches!(run(&dir), Err(Error::Manifest { .. })));
+    assert!(!dir.path().join("dict.db").exists());
+}
+
+#[test]
+fn etymology_number_as_integer() {
+    let dir = TempDir::new("etymint");
+    let lines = vec![
+        to_line(
+            &entry("es", "vela", "noun")
+                .etymology_int(3)
+                .sense(sense(["candle"]))
+                .build(),
+        ),
+        to_line(
+            &entry("es", "vela", "noun")
+                .etymology(1)
+                .sense(sense(["sail"]))
+                .build(),
+        ),
+        to_line(
+            &entry("es", "vela", "noun")
+                .field("etymology_number", serde_json::json!("3"))
+                .sense(sense(["vigil"]))
+                .build(),
+        ),
+    ];
+    write_lines(&dir, lines);
+    let stats = run(&dir).unwrap();
+    let c = open(&dir.path().join("dict.db"));
+    assert_eq!(entry_keys(&c, "vela"), ["noun 1", "noun 3"]);
+    // "3" and 3 are the same etymology, so they merge.
+    assert_eq!(stats.counters["es.duplicates_merged"], 1);
+    assert_eq!(
+        strings(
+            &c,
+            "SELECT gloss FROM senses WHERE entry_id = 2 ORDER BY ord",
+            []
+        ),
+        ["candle", "vigil"]
+    );
+}
+
+#[test]
+fn sample_view() {
+    let path = &corpus().0;
+    let fui = importer::sample::sample(path, "fui").unwrap();
+    assert!(fui.starts_with("fui → ir [verb] ("), "{fui}");
+    assert!(fui.contains(", ser [verb] ("), "{fui}");
+    let cancion = importer::sample::sample(path, "canción").unwrap();
+    assert!(
+        cancion.starts_with("canción (noun)  /kanˈθjon/"),
+        "{cancion}"
+    );
+    assert!(cancion.contains("1. (feminine) song"), "{cancion}");
+    assert!(cancion.contains("plural: canciones"), "{cancion}");
+    let none = importer::sample::sample(path, "zzz").unwrap();
+    assert_eq!(none, "zzz: not found\n");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Determinism
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn two_imports_are_byte_identical() {
+    let lines = fixture_lines(Some((5000, 42)));
+    let a = TempDir::new("det-a");
+    let b = TempDir::new("det-b");
+    write_lines(&a, lines.clone());
+    write_lines(&b, lines);
+    let sa = run(&a).unwrap();
+    let sb = run(&b).unwrap();
+    assert_eq!(sa, sb);
+    assert!(sa.rows_of("forms") > 1000);
+    let da = std::fs::read(a.path().join("dict.db")).unwrap();
+    let db = std::fs::read(b.path().join("dict.db")).unwrap();
+    assert!(da == db, "the two DBs differ");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Failure invariants
+// ---------------------------------------------------------------------------------------------
+
+const OLD: &[u8] = b"old database bytes";
+
+fn assert_untouched(dir: &TempDir) {
+    let o = opts(dir);
+    assert_eq!(std::fs::read(&o.out).unwrap(), OLD);
+    assert!(!tmp_path(&o.out).exists(), "tmp left behind");
+}
+
+#[test]
+fn cancel_while_reading_keeps_old_db() {
+    let dir = TempDir::new("cancel-read");
+    write_lines(&dir, fixture_lines(Some((15_000, 1))));
+    std::fs::write(opts(&dir).out, OLD).unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut seen_lines = 0;
+    let r = import(
+        &opts(&dir),
+        &mut |p: Progress| {
+            if p.phase == Phase::Reading && p.lines_read > 0 && seen_lines == 0 {
+                seen_lines = p.lines_read;
+                cancel.store(true, Ordering::Relaxed);
+            }
+        },
+        &cancel,
+    );
+    assert!(matches!(r, Err(Error::Cancelled)), "{r:?}");
+    // Cancelled at the first in-stream check, long before the end of the file.
+    assert_eq!(seen_lines, 10_000);
+    assert_untouched(&dir);
+}
+
+#[test]
+fn cancel_at_each_later_phase_keeps_old_db() {
+    for target in [
+        Phase::Resolving,
+        Phase::Writing,
+        Phase::Indexing,
+        Phase::FullText,
+        Phase::Vacuum,
+        Phase::Finishing,
+    ] {
+        let dir = TempDir::new("cancel-phase");
+        write_lines(&dir, fixture_lines(Some((3000, 2))));
+        std::fs::write(opts(&dir).out, OLD).unwrap();
+        let cancel = AtomicBool::new(false);
+        let tmp_seen = Mutex::new(false);
+        let tmp = tmp_path(&opts(&dir).out);
+        let r = import(
+            &opts(&dir),
+            &mut |p: Progress| {
+                if p.phase == target {
+                    if tmp.exists() {
+                        *tmp_seen.lock().unwrap() = true;
+                    }
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+            &cancel,
+        );
+        assert!(matches!(r, Err(Error::Cancelled)), "{target:?}: {r:?}");
+        if target != Phase::Resolving {
+            assert!(
+                *tmp_seen.lock().unwrap(),
+                "{target:?}: tmp should exist mid-write"
+            );
+        }
+        assert_untouched(&dir);
+    }
+}
+
+#[test]
+fn corrupt_gzip_keeps_old_db() {
+    let dir = TempDir::new("corrupt");
+    write_lines(&dir, fixture_lines(Some((3000, 3))));
+    let gz = dir.path().join(KAIKKI_FILE);
+    let mut bytes = std::fs::read(&gz).unwrap();
+    let mid = bytes.len() / 2;
+    for b in &mut bytes[mid..mid + 64] {
+        *b ^= 0x5a;
+    }
+    std::fs::write(&gz, bytes).unwrap();
+    std::fs::write(opts(&dir).out, OLD).unwrap();
+    let r = run(&dir);
+    assert!(matches!(r, Err(Error::Read { .. })), "{r:?}");
+    assert_untouched(&dir);
+}
+
+#[test]
+fn truncated_gzip_keeps_old_db() {
+    let dir = TempDir::new("truncated");
+    write_lines(&dir, fixture_lines(Some((3000, 4))));
+    let gz = dir.path().join(KAIKKI_FILE);
+    let bytes = std::fs::read(&gz).unwrap();
+    std::fs::write(&gz, &bytes[..bytes.len() * 2 / 3]).unwrap();
+    std::fs::write(opts(&dir).out, OLD).unwrap();
+    let r = run(&dir);
+    assert!(matches!(r, Err(Error::Read { .. })), "{r:?}");
+    assert_untouched(&dir);
+}
+
+#[test]
+fn missing_input_keeps_old_db() {
+    let dir = TempDir::new("missing");
+    std::fs::write(opts(&dir).out, OLD).unwrap();
+    assert!(matches!(run(&dir), Err(Error::Io { .. })));
+    assert_untouched(&dir);
+}
+
+#[test]
+fn success_replaces_old_db_and_removes_stale_tmp() {
+    let dir = TempDir::new("replace");
+    write_lines(&dir, fixture_lines(None));
+    let o = opts(&dir);
+    std::fs::write(&o.out, OLD).unwrap();
+    std::fs::write(tmp_path(&o.out), b"stale tmp").unwrap();
+    run(&dir).unwrap();
+    assert!(!tmp_path(&o.out).exists());
+    let c = open(&o.out);
+    assert!(count(&c, "SELECT count(*) FROM entries", []) > 20);
+    let jm: String = c
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap();
+    assert_ne!(jm, "wal");
+}

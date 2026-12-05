@@ -3,6 +3,7 @@
 mod ci;
 mod fetch;
 mod filter;
+mod gen_fixtures;
 mod manifest;
 
 use std::path::{Path, PathBuf};
@@ -24,6 +25,8 @@ enum Command {
     Ci,
     /// Download the raw data dumps listed in data/sources.toml into data/raw/.
     Fetch(fetch::FetchArgs),
+    /// Generate fixture data (a fake `data/raw/`) for importer tests.
+    GenFixtures(gen_fixtures::GenFixturesArgs),
 }
 
 /// The workspace root, derived from this crate's manifest dir (not the cwd).
@@ -41,6 +44,7 @@ fn run() -> Result<()> {
     match cli.command {
         Command::Ci => ci::run(&root),
         Command::Fetch(args) => fetch::run(&root, &args),
+        Command::GenFixtures(args) => gen_fixtures::run(&args),
     }
 }
 

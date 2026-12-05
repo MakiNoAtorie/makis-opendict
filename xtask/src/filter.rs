@@ -76,10 +76,14 @@ fn process_line(line: &str, out: &mut Vec<u8>) -> Result<Option<u64>, ()> {
     ) {
         return Ok(None);
     }
+    // Wiktionary maintenance categories ("Requests for ...", "Terms with X translations")
+    // are never used and make up a large share of the stored file.
+    obj.remove("categories");
     let mut dropped = filter_translations(obj, "translations");
     if let Some(Value::Array(senses)) = obj.get_mut("senses") {
         for sense in senses {
             if let Value::Object(sense) = sense {
+                sense.remove("categories");
                 dropped += filter_translations(sense, "translations");
             }
         }
@@ -263,6 +267,18 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn categories_are_removed() {
+        let input = line(&json!({"word": "a", "lang_code": "es", "categories": ["x"],
+            "senses": [{"glosses": ["g"], "categories": ["y"]}]}));
+        let (_, out) = filter_gz_bytes(&gzip(input.as_bytes())[..]).unwrap();
+        let got: Value = serde_json::from_str(&gunzip_lines(&out)[0]).unwrap();
+        assert_eq!(
+            got,
+            json!({"word": "a", "lang_code": "es", "senses": [{"glosses": ["g"]}]})
+        );
     }
 
     #[test]

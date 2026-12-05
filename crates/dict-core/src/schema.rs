@@ -1,0 +1,192 @@
+//! The `dict.db` schema.
+//!
+//! The importer bulk-loads faster without indexes, so the DDL is split in two:
+//! [`DICT_TABLES`] (tables and the FTS table) and [`DICT_INDEXES`] (plain indexes).
+//! [`DICT_SCHEMA`] is their concatenation.
+//!
+//! - [`create_dict_schema`] runs the tables only and inserts the `schema_version` meta row.
+//! - [`create_dict_indexes`] runs the indexes; call it after bulk loading.
+//!
+//! A finished `dict.db` has both.
+
+use rusqlite::Connection;
+
+use crate::Error;
+
+/// Version of the `dict.db` schema. The app refuses a DB whose `meta.schema_version` differs.
+pub const SCHEMA_VERSION: i64 = 1;
+
+// The DDL lives in macros so `DICT_SCHEMA` can be a compile-time `concat!` of the two parts.
+macro_rules! tables_ddl {
+    () => {
+        "
+CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE entries(
+  id INTEGER PRIMARY KEY, lang TEXT NOT NULL, word TEXT NOT NULL, word_fold TEXT NOT NULL,
+  pos TEXT NOT NULL, etym_no INTEGER NOT NULL DEFAULT 0,   -- 0 = no etymology number
+  ipa TEXT, n_senses INTEGER NOT NULL                      -- n_senses: ranking tiebreak
+);
+CREATE TABLE senses(id INTEGER PRIMARY KEY, entry_id INTEGER NOT NULL, ord INTEGER NOT NULL,
+  gloss TEXT NOT NULL, tags TEXT);                         -- tags: space-separated
+CREATE TABLE examples(sense_id INTEGER NOT NULL, ord INTEGER NOT NULL, text TEXT NOT NULL, translation TEXT);
+CREATE TABLE translations(sense_id INTEGER NOT NULL, target_lang TEXT NOT NULL, term TEXT NOT NULL,
+  term_fold TEXT NOT NULL, source TEXT NOT NULL);          -- source: 'gloss' | 'wikt-translations'
+CREATE TABLE forms(form TEXT NOT NULL, form_fold TEXT NOT NULL, entry_id INTEGER NOT NULL, tags TEXT);
+CREATE TABLE relations(entry_id INTEGER NOT NULL, sense_id INTEGER, kind TEXT NOT NULL,  -- 'syn' | 'ant'
+  term TEXT NOT NULL, source TEXT NOT NULL);               -- 'oewn' | 'wikt'
+CREATE VIRTUAL TABLE gloss_fts USING fts5(gloss, content='senses', content_rowid='id',
+  tokenize='unicode61 remove_diacritics 2');
+"
+    };
+}
+
+macro_rules! indexes_ddl {
+    () => {
+        "
+CREATE INDEX entries_lang_fold ON entries(lang, word_fold);
+CREATE INDEX senses_entry ON senses(entry_id, ord);
+CREATE INDEX examples_sense ON examples(sense_id, ord);
+CREATE INDEX translations_sense ON translations(sense_id);
+CREATE INDEX translations_lang_fold ON translations(target_lang, term_fold);
+CREATE INDEX forms_fold ON forms(form_fold);
+CREATE INDEX forms_entry ON forms(entry_id);
+CREATE INDEX relations_entry ON relations(entry_id);
+"
+    };
+}
+
+/// Tables and the FTS5 table (no indexes).
+pub const DICT_TABLES: &str = tables_ddl!();
+
+/// Plain indexes. Created after bulk loading.
+pub const DICT_INDEXES: &str = indexes_ddl!();
+
+/// The full DDL: [`DICT_TABLES`] followed by [`DICT_INDEXES`].
+pub const DICT_SCHEMA: &str = concat!(tables_ddl!(), indexes_ddl!());
+
+/// Creates the tables (no indexes) and the `schema_version` meta row.
+pub fn create_dict_schema(conn: &Connection) -> Result<(), Error> {
+    conn.execute_batch(DICT_TABLES)?;
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES (?1, ?2)",
+        (meta_keys::SCHEMA_VERSION, SCHEMA_VERSION.to_string()),
+    )?;
+    Ok(())
+}
+
+/// Creates the indexes. Call after bulk loading.
+pub fn create_dict_indexes(conn: &Connection) -> Result<(), Error> {
+    conn.execute_batch(DICT_INDEXES)?;
+    Ok(())
+}
+
+/// Naming scheme for `meta` keys: `schema_version`, `source.<id>.<field>`, `stats.<name>`.
+pub mod meta_keys {
+    /// Key holding the schema version.
+    pub const SCHEMA_VERSION: &str = "schema_version";
+
+    /// Key for a per-source field, e.g. `source.kaikki-es.sha256`.
+    pub fn source_key(source_id: &str, field: &str) -> String {
+        format!("source.{source_id}.{field}")
+    }
+
+    /// Key for a statistic, e.g. `stats.entries`.
+    pub fn stat_key(name: &str) -> String {
+        format!("stats.{name}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mem() -> Connection {
+        Connection::open_in_memory().unwrap()
+    }
+
+    #[test]
+    fn schema_applies_and_version_reads_back() {
+        let conn = mem();
+        create_dict_schema(&conn).unwrap();
+        let v: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                [meta_keys::SCHEMA_VERSION],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(v.parse::<i64>().unwrap(), SCHEMA_VERSION);
+        assert_eq!(v, "1");
+    }
+
+    #[test]
+    fn tables_have_no_indexes_until_requested() {
+        let conn = mem();
+        create_dict_schema(&conn).unwrap();
+        let count = |conn: &Connection| -> i64 {
+            conn.query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count(&conn), 0);
+        create_dict_indexes(&conn).unwrap();
+        assert_eq!(count(&conn), 8);
+    }
+
+    #[test]
+    fn full_schema_constant_equals_parts() {
+        assert_eq!(DICT_SCHEMA, format!("{DICT_TABLES}{DICT_INDEXES}"));
+        let conn = mem();
+        conn.execute_batch(DICT_SCHEMA).unwrap();
+    }
+
+    #[test]
+    fn fts_rebuild_and_diacritic_insensitive_match() {
+        let conn = mem();
+        create_dict_schema(&conn).unwrap();
+        create_dict_indexes(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO entries(id, lang, word, word_fold, pos, n_senses) VALUES (1, 'es', 'canto', 'canto', 'noun', 2)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO senses(id, entry_id, ord, gloss) VALUES (1, 1, 0, 'una canción popular')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO senses(id, entry_id, ord, gloss) VALUES (2, 1, 1, 'borde de una piedra')",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO gloss_fts(gloss_fts) VALUES('rebuild')", [])
+            .unwrap();
+        let hits = |q: &str| -> Vec<i64> {
+            let mut stmt = conn
+                .prepare("SELECT rowid FROM gloss_fts WHERE gloss_fts MATCH ?1 ORDER BY rowid")
+                .unwrap();
+            stmt.query_map([q], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        assert_eq!(hits("cancion"), vec![1]);
+        assert_eq!(hits("canción"), vec![1]);
+        assert_eq!(hits("piedra"), vec![2]);
+        assert!(hits("nada").is_empty());
+    }
+
+    #[test]
+    fn meta_key_naming() {
+        assert_eq!(meta_keys::SCHEMA_VERSION, "schema_version");
+        assert_eq!(
+            meta_keys::source_key("kaikki-es", "sha256"),
+            "source.kaikki-es.sha256"
+        );
+        assert_eq!(meta_keys::stat_key("entries"), "stats.entries");
+    }
+}
