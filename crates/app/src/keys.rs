@@ -28,6 +28,11 @@
 //!   events are involved: egui-winit sends none while Cmd/Ctrl is held. egui's own
 //!   `zoom_with_keyboard` is off.
 //! - **Cmd+Shift+C**: copy the entry as plain text (Cmd+C copies the selected text).
+//! - **Cmd+Shift+← / Cmd+Shift+→** (Ctrl+Shift+←/→ off macOS): switch to the previous/next
+//!   direction (ES→EN, EN→ES, Synonyms, wrapping around), focus the search box with its text
+//!   selected, and search the query in the new direction. On the main screen always, so in
+//!   the search box these keys no longer select to the line start/end (macOS) or by word
+//!   (Windows/Linux); Cmd/Ctrl+←/→ without Shift still move the cursor.
 
 use eframe::egui::{Event, InputState, Key, Modifiers, PointerButton};
 
@@ -41,6 +46,9 @@ pub struct Keys {
     pub forward: bool,
     pub copy: bool,
     pub zoom: Option<Zoom>,
+    /// −1 for Cmd+Shift+←, +1 for Cmd+Shift+→ (summed over the frame's presses): steps through
+    /// [`dict_core::Direction::ALL`].
+    pub direction_by: i32,
     /// −1 for ↑, +1 for ↓ (summed over the frame's presses).
     pub move_by: i32,
     pub enter: bool,
@@ -55,6 +63,8 @@ pub struct KeyContext {
     pub alt_arrows: bool,
     /// ↑/↓/Enter act on the lists (main screen, focus on the search box or nowhere).
     pub list_keys: bool,
+    /// Cmd+Shift+←/→ switch the direction (main screen with a database).
+    pub direction_keys: bool,
 }
 
 /// Removes the key presses matching `pred(key, physical_key, modifiers)`; returns how many.
@@ -116,6 +126,13 @@ pub fn read(i: &mut InputState, cx: KeyContext) -> Keys {
         };
     }
 
+    if cx.direction_keys {
+        // Shift required, no Alt; on macOS Cmd only (not Ctrl).
+        let arrow_cmd = |m: Modifiers| cmd(m) && m.shift && !m.alt && !(cx.mac && m.ctrl);
+        let next = consume(i, |key, _, m| key == Key::ArrowRight && arrow_cmd(m));
+        let prev = consume(i, |key, _, m| key == Key::ArrowLeft && arrow_cmd(m));
+        k.direction_by = i32::try_from(next).unwrap_or(i32::MAX) - i32::try_from(prev).unwrap_or(0);
+    }
     if cx.list_keys {
         let down = consume(i, |key, _, m| key == Key::ArrowDown && only(m));
         let up = consume(i, |key, _, m| key == Key::ArrowUp && only(m));
@@ -262,6 +279,7 @@ mod tests {
         mac: true,
         alt_arrows: true,
         list_keys: true,
+        direction_keys: true,
     };
     const WIN: KeyContext = KeyContext { mac: false, ..MAC };
     const CMD: Modifiers = Modifiers::MAC_CMD.plus(Modifiers::COMMAND);
@@ -394,6 +412,48 @@ mod tests {
         };
         let (k, left) = run(ev(), off);
         assert_eq!((k.move_by, k.enter, left), (0, false, 5));
+    }
+
+    #[test]
+    fn cmd_shift_arrows_switch_direction() {
+        let right = |m| vec![key(Key::ArrowRight, None, m)];
+        let left = |m| vec![key(Key::ArrowLeft, None, m)];
+        let mac = CMD.plus(Modifiers::SHIFT);
+        let win = Modifiers::COMMAND
+            .plus(Modifiers::CTRL)
+            .plus(Modifiers::SHIFT);
+        let switched = |by| Keys {
+            direction_by: by,
+            ..Keys::default()
+        };
+        assert_eq!(run(right(mac), MAC), (switched(1), 0));
+        assert_eq!(run(left(mac), MAC), (switched(-1), 0));
+        assert_eq!(run(right(win), WIN), (switched(1), 0));
+        assert_eq!(run(left(win), WIN), (switched(-1), 0));
+        // Left to the text edit: without Shift (cursor moves), with Alt, Ctrl+Shift on
+        // macOS, Cmd (Super) off macOS.
+        for (m, cx) in [
+            (CMD, MAC),
+            (Modifiers::COMMAND.plus(Modifiers::CTRL), WIN),
+            (mac.plus(Modifiers::ALT), MAC),
+            (Modifiers::CTRL.plus(Modifiers::SHIFT), MAC),
+            (Modifiers::MAC_CMD.plus(Modifiers::SHIFT), WIN),
+        ] {
+            assert_eq!(run(right(m), cx), (Keys::default(), 1), "{m:?}");
+        }
+        // Off the main screen.
+        let off = KeyContext {
+            direction_keys: false,
+            ..MAC
+        };
+        assert_eq!(run(right(mac), off), (Keys::default(), 1));
+        // Presses in one frame add up.
+        let three = vec![
+            key(Key::ArrowRight, None, mac),
+            key(Key::ArrowRight, None, mac),
+            key(Key::ArrowLeft, None, mac),
+        ];
+        assert_eq!(run(three, MAC).0.direction_by, 1);
     }
 
     #[test]

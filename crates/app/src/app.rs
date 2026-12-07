@@ -18,6 +18,8 @@
 //! its text is selected — which is the state after every navigation, Enter and Cmd+L, so
 //! repeated Alt+← keeps going back. Cmd/Ctrl +/−/0 set the text size (egui's own
 //! `zoom_with_keyboard` is off). Cmd/Ctrl+Shift+C copies the entry as plain text.
+//! Cmd/Ctrl+Shift+←/→ step through the directions and focus the search box, whose query is
+//! then searched in the new direction.
 //!
 //! The global hotkey ([`HotkeyService`]) shows and focuses the window and the search box. It
 //! is never registered in bench mode.
@@ -510,6 +512,7 @@ impl App {
                     selection,
                 ),
             list_keys: main && (search_focused || nothing_focused),
+            direction_keys: main,
         };
         let k = ctx.input_mut(|i| keys::read(i, cx));
         if let Some(z) = k.zoom {
@@ -695,6 +698,15 @@ impl App {
         }
         if k.copy {
             self.copy_entry(ctx, now);
+        }
+        if k.direction_by != 0 {
+            // The query is searched again in the new direction (the search refreshes when
+            // its direction changes), with the box focused and its text selected.
+            self.set_direction(step_direction(self.search.direction, k.direction_by));
+            if !self.search.query.trim().is_empty() {
+                self.tab = Tab::Results;
+            }
+            self.focus_search(ctx);
         }
         if k.move_by != 0 {
             match self.tab {
@@ -1315,6 +1327,13 @@ impl App {
     }
 }
 
+/// The direction `by` steps from `d` in [`Direction::ALL`], wrapping around.
+fn step_direction(d: Direction, by: i32) -> Direction {
+    let n = Direction::ALL.len() as i32;
+    let at = Direction::ALL.iter().position(|&x| x == d).unwrap_or(0) as i32;
+    Direction::ALL[(at + by).rem_euclid(n) as usize]
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.frames += 1;
@@ -1370,6 +1389,18 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direction_steps_wrap_around() {
+        use Direction::{EnEs, EsEn, Synonyms};
+        assert_eq!(step_direction(EsEn, 1), EnEs);
+        assert_eq!(step_direction(EnEs, 1), Synonyms);
+        assert_eq!(step_direction(Synonyms, 1), EsEn);
+        assert_eq!(step_direction(EsEn, -1), Synonyms);
+        assert_eq!(step_direction(Synonyms, -1), EnEs);
+        assert_eq!(step_direction(EnEs, 3), EnEs);
+        assert_eq!(step_direction(EnEs, -4), EsEn);
+    }
 
     /// The missing-DB screen gets the explicit path and, for a file that is not a
     /// dictionary, the reason. (Schema-version refusals are tested in dict-cli's goldens.)

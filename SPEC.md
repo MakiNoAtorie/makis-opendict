@@ -210,7 +210,7 @@ favorites(lang TEXT, word TEXT, pos TEXT, added_ts INTEGER, PRIMARY KEY(lang, wo
    - a corrupt or newer `user.db` never stops the app from starting
    - the idle memory and cold start targets still hold
 6. **Polish.**
-   - Full keyboard use: the search box is always reachable with Ctrl/Cmd+L, ↑/↓ move through results, and Enter opens an entry.
+   - Full keyboard use: the search box is always reachable with Ctrl/Cmd+L, ↑/↓ move through results, and Enter opens an entry. Ctrl/Cmd+Shift+←/→ switch to the previous/next direction (ES→EN, EN→ES, Synonyms, wrapping around), focus the search box with its text selected, and search its query in the new direction.
    - A global hotkey shows and focuses the app. The default is Ctrl+Alt+D on Windows and ⌥⌘D on macOS, and it can be changed.
    - Light and dark themes that follow the OS by default.
    - The About & Licenses screen, which includes the license of every bundled font.
