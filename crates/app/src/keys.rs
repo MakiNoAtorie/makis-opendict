@@ -29,7 +29,7 @@
 //!   `zoom_with_keyboard` is off.
 //! - **Cmd+Shift+C**: copy the entry as plain text (Cmd+C copies the selected text).
 //! - **Cmd+Shift+← / Cmd+Shift+→** (Ctrl+Shift+←/→ off macOS): switch to the previous/next
-//!   direction (ES→EN, EN→ES, Synonyms, wrapping around), focus the search box with its text
+//!   direction (Synonyms, ES→EN, EN→ES, wrapping around), focus the search box with its text
 //!   selected, and search the query in the new direction. On the main screen always, so in
 //!   the search box these keys no longer select to the line start/end (macOS) or by word
 //!   (Windows/Linux); Cmd/Ctrl+←/→ without Shift still move the cursor.

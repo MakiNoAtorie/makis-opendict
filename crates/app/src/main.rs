@@ -16,7 +16,7 @@
 //!   `OPENDICT_STATE_DIR` names a scratch dir, and even then nothing is saved — uses an
 //!   in-memory `user.db`, registers no global hotkey); `OPENDICT_BENCH_QUERY=<word>` looks
 //!   the word up and shows its first entry before that first frame, in the direction
-//!   `OPENDICT_BENCH_DIR=es-en|en-es|syn` (default ES→EN). For screenshots,
+//!   `OPENDICT_BENCH_DIR=es-en|en-es|syn` (default: the stored direction). For screenshots,
 //!   `OPENDICT_BENCH_SCREEN=settings|about|update-confirm` opens that screen (the last: the
 //!   Settings screen with the "Update database" confirmation open),
 //!   `OPENDICT_BENCH_UPDATE=progress|done|failed|swap-failed` shows a canned update status

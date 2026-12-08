@@ -100,7 +100,7 @@ pub fn key_lines(mac: bool) -> Vec<(&'static str, &'static str)> {
             ("Enter", "open the selected entry"),
             (
                 "Cmd+Shift+← / Cmd+Shift+→",
-                "previous / next direction (ES→EN, EN→ES, Synonyms)",
+                "previous / next direction (Synonyms, ES→EN, EN→ES)",
             ),
             ("Cmd+[ / Cmd+]", "back / forward"),
             (
@@ -121,7 +121,7 @@ pub fn key_lines(mac: bool) -> Vec<(&'static str, &'static str)> {
             ("Enter", "open the selected entry"),
             (
                 "Ctrl+Shift+← / Ctrl+Shift+→",
-                "previous / next direction (ES→EN, EN→ES, Synonyms)",
+                "previous / next direction (Synonyms, ES→EN, EN→ES)",
             ),
             ("Alt+← / Alt+→", "back / forward"),
             (

@@ -150,7 +150,7 @@ favorites(lang TEXT, word TEXT, pos TEXT, added_ts INTEGER, PRIMARY KEY(lang, wo
   - The secondary source is the reverse index of ES→EN glosses (`source='gloss'`). It is shown below the primary results with less emphasis. When a query has no primary hits, the GUI and the CLI both show the first reverse hit's entry. **[decision, final review]**
 - **Merging duplicates:** the dedupe key is `(lang, word, pos, etym_no)` for entries. For translations and relations it is `(normalized term, sense)`. Synonyms from OEWN and from Wiktionary are unioned, and the `source` of each is kept.
 - **Synonyms view [decision, CP8]:** for writing, exact synonyms are not enough, so the view also shows words that are close in meaning, ranked by how close they are. See "Synonyms view" below.
-- **Direction toggle:** ES→EN / EN→ES / Synonyms. The last direction used is remembered. Words spelled the same in both languages (`once`, `red`, `sale`) follow the toggle; the app does not auto-detect the language.
+- **Direction toggle:** Synonyms / ES→EN / EN→ES. **[decision, post-CP8]** Synonyms comes first and is the default on first launch, because the app is mainly a thesaurus for writing. The last direction used is remembered. Words spelled the same in both languages (`once`, `red`, `sale`) follow the toggle; the app does not auto-detect the language.
 
 ## Synonyms view
 
@@ -258,7 +258,7 @@ Relations exist for `en` entries only. Every relation row has a `kind`:
    - a corrupt or newer `user.db` never stops the app from starting
    - the idle memory and cold start targets still hold
 6. **Polish.**
-   - Full keyboard use: the search box is always reachable with Ctrl/Cmd+L, ↑/↓ move through results, and Enter opens an entry. Ctrl/Cmd+Shift+←/→ switch to the previous/next direction (ES→EN, EN→ES, Synonyms, wrapping around), focus the search box with its text selected, and search its query in the new direction.
+   - Full keyboard use: the search box is always reachable with Ctrl/Cmd+L, ↑/↓ move through results, and Enter opens an entry. Ctrl/Cmd+Shift+←/→ switch to the previous/next direction (Synonyms, ES→EN, EN→ES, wrapping around), focus the search box with its text selected, and search its query in the new direction.
    - A global hotkey shows and focuses the app. The default is Ctrl+Alt+D on Windows and ⌥⌘D on macOS, and it can be changed.
    - Light and dark themes that follow the OS by default.
    - The About & Licenses screen, which includes the license of every bundled font.

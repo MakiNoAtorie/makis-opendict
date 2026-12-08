@@ -204,7 +204,7 @@ mod tests {
                 .into(),
         );
         let s = Settings::load(Some(&st));
-        assert_eq!(s.direction(), Direction::EsEn);
+        assert_eq!(s.direction(), Direction::Synonyms);
         assert_eq!(s.font().key, fonts::DEFAULT_FONT);
         assert_eq!(s.theme(), ThemeChoice::System);
         assert_eq!(s.text_size(), fonts::DEFAULT_TEXT_SIZE);

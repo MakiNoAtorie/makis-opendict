@@ -67,7 +67,7 @@ use crate::user::{self, UserData};
 #[derive(Debug, Clone, Default)]
 pub struct Bench {
     pub query: Option<String>,
-    /// `OPENDICT_BENCH_DIR=es-en|en-es|syn`: the direction of the query (default ES→EN).
+    /// `OPENDICT_BENCH_DIR=es-en|en-es|syn`: the direction of the query (default: the stored one).
     pub direction: Option<Direction>,
     pub screen: Option<Screen>,
     pub theme: Option<ThemeChoice>,
@@ -1393,11 +1393,11 @@ mod tests {
     #[test]
     fn direction_steps_wrap_around() {
         use Direction::{EnEs, EsEn, Synonyms};
+        assert_eq!(step_direction(Synonyms, 1), EsEn);
         assert_eq!(step_direction(EsEn, 1), EnEs);
         assert_eq!(step_direction(EnEs, 1), Synonyms);
-        assert_eq!(step_direction(Synonyms, 1), EsEn);
-        assert_eq!(step_direction(EsEn, -1), Synonyms);
         assert_eq!(step_direction(Synonyms, -1), EnEs);
+        assert_eq!(step_direction(EsEn, -1), Synonyms);
         assert_eq!(step_direction(EnEs, 3), EnEs);
         assert_eq!(step_direction(EnEs, -4), EsEn);
     }
@@ -1624,6 +1624,7 @@ mod tests {
         let (dir, d) = crate::test_db::dict_from("app-reselect-etym", lines);
         drop(d);
         let mut app = bench_app(&dir);
+        app.search.direction = Direction::EsEn;
         app.search.query = "zorrete".into();
         app.refresh(0.0);
         let key = WordKey::of(&app.entry.as_ref().unwrap().entry.summary);
@@ -1688,6 +1689,8 @@ mod tests {
         let (dir, d) = crate::test_db::dict_from("app-reverse-history", lines);
         drop(d);
         let mut app = bench_app(&dir);
+        // From a Spanish entry, an English link opens in EN→ES.
+        app.search.direction = Direction::EsEn;
         app.follow(Link {
             target: "wolfhoundish".into(),
             lang: dict_core::Lang::En,

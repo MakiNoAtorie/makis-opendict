@@ -56,17 +56,18 @@ impl FromSql for Lang {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Direction {
     /// Spanish headwords, English glosses.
-    #[default]
     EsEn,
     /// English headwords with Spanish translations, plus the reverse index of Spanish glosses.
     EnEs,
-    /// English headwords; the entry view emphasizes synonyms and antonyms.
+    /// English headwords; the entry view emphasizes synonyms and antonyms. The default:
+    /// the app is mainly a thesaurus for writing.
+    #[default]
     Synonyms,
 }
 
 impl Direction {
     /// All directions, in toggle order.
-    pub const ALL: [Direction; 3] = [Direction::EsEn, Direction::EnEs, Direction::Synonyms];
+    pub const ALL: [Direction; 3] = [Direction::Synonyms, Direction::EsEn, Direction::EnEs];
 
     /// The language of the headwords searched: `es` for ES→EN, `en` otherwise.
     pub fn source_lang(self) -> Lang {
