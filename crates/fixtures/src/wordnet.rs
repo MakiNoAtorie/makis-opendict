@@ -4,7 +4,8 @@
 //!   lemmas) and, where an entry needs more than a bare sense, a [`lex_entry`] with
 //!   pronunciations, forms and sense relations. `LexicalEntry` and `Sense` elements are derived
 //!   from the synsets' members, so every `Sense` points at a synset that lists its entry.
-//! - [`oewn_corpus`]: a curated, deterministic lexicon covering what the importer must handle.
+//! - [`oewn_corpus`]: a curated, deterministic lexicon covering what the importer must handle;
+//!   [`relations_lexicon`] and [`quality_lexicon`] for the relation kinds and quality rules.
 //! - [`write_xml_gz`]: a gzip writer with no timestamp, so the same XML gives the same bytes.
 //!
 //! The DOCTYPE names an external DTD URL, as the real file does. A reader must never fetch it:
@@ -236,7 +237,7 @@ impl LexEntryBuilder {
     }
 
     /// Add a `SenseRelation` on the sense in `synset` (an id) to the sense of `target_lemma` in
-    /// `target_synset`. Only `antonym` is meaningful to the importer; the others must be ignored.
+    /// `target_synset`. The importer reads `antonym`, `also` and `similar`; the others must be ignored.
     pub fn sense_relation(
         mut self,
         synset: &str,
@@ -603,7 +604,7 @@ fn write_synset(out: &mut String, s: &SynsetBuilder) {
 /// - `happy` (adj): three synsets, the first (`01151786-a`) shared with `glad`, the others
 ///   satellites (`s`): `felicitous`, and `well-chosen` (hyphen: sense id `well--chosen`).
 ///   `happy` has `antonym` to `unhappy` (and back), a `derivation` to `happiness`, two
-///   `Form`s and GB/US pronunciations. The synset `similar` relations must be ignored.
+///   `Form`s and GB/US pronunciations. The synset `similar` relations give `similar` rows.
 /// - `dog` (noun): `dog`, `domestic dog` (multi-word), `Canis familiaris` (mixed case) in one
 ///   synset, plus an `andiron` synset with `firedog`; `dog` (verb): synset `chase`,
 ///   `chase after`, `tail`, `go after`, `dog`, and a second synset for `chase`/`chase after`.
@@ -833,6 +834,257 @@ pub fn oewn_corpus() -> String {
         )
         .syntactic_behaviour("vtai", "Something ----s something")
         .syntactic_behaviour("vtaa", "Somebody ----s somebody")
+        .build()
+}
+
+/// A lexicon for the richer synonym relations (SPEC "Synonyms view") and the Moby attachment
+/// (with [`crate::moby::moby_corpus`]). All definitions are invented; none of its lemmas are in
+/// [`oewn_corpus`]'s kaikki corpus except `necklace` (in [`crate::kaikki::relations_corpus`]).
+///
+/// - `walk` (verb): sense 1 "use one's feet to advance; advance by steps" (hypernym `travel`,
+///   `go`, `move`, `locomote`; hyponyms `stroll`/`saunter`, `amble`/`mosey`, `trudge`/`slog`),
+///   sense 2 "accompany or escort" (hypernym `accompany`/`escort`). `walk` (noun): "the act of
+///   traveling by foot", with `walking` (hypernym `locomotion`/`travel`, whose other hyponym is
+///   `run`/`running`; hyponyms `stroll`/`saunter` and `hike`/`hiking`/`tramp`).
+/// - `sad` (adj): sense 1 "experiencing or showing sorrow" (`similar` `sorrowful`/`doleful`,
+///   `also` `melancholy`/`melancholic`, a sense-level `also` to `blue`, antonym `glad`); sense 2
+///   "bad; unfortunate", with `deplorable`.
+/// - `jewelry`/`jewellery` (noun): hyponyms `necklace`, `bracelet`/`bangle`, `ring`/`band`,
+///   `brooch`/`breastpin` (the last one listed only as `hypernym` on `brooch`, not as `hyponym`
+///   on `jewelry`), and an `instance_hyponym` `Hope Diamond` (with `instance_hypernym` back).
+///   `necklace` has hyponym `choker`/`collar`/`dog collar`.
+/// - Sibling cap: `kindparent` has 26 hyponyms `kind01`..`kind26`, `sortparent` 25 hyponyms
+///   `sort01`..`sort25`.
+pub fn relations_lexicon() -> String {
+    let n = |k: u32| synset_id(k, 'n');
+    let v = |k: u32| synset_id(k, 'v');
+    let a = |k: u32| synset_id(k, 'a');
+    let s = |k: u32| synset_id(k, 's');
+    let mut lex = lexicon()
+        // --- walk -------------------------------------------------------------------------------
+        .synset(
+            synset(61001, 'v')
+                .member("walk")
+                .definition("use one's feet to advance; advance by steps")
+                .relation("hypernym", &v(61010))
+                .relation("hyponym", &v(61011))
+                .relation("hyponym", &v(61012))
+                .relation("hyponym", &v(61013)),
+        )
+        .synset(
+            synset(61002, 'v')
+                .member("walk")
+                .definition("accompany or escort")
+                .relation("hypernym", &v(61014)),
+        )
+        .synset(
+            synset(61003, 'n')
+                .members(["walk", "walking"])
+                .definition("the act of traveling by foot")
+                .relation("hypernym", &n(61020))
+                .relation("hyponym", &n(61021))
+                .relation("hyponym", &n(61022)),
+        )
+        .synset(
+            synset(61010, 'v')
+                .members(["travel", "go", "move", "locomote"])
+                .definition("change location")
+                .relation("hyponym", &v(61001)),
+        )
+        .synset(
+            synset(61011, 'v')
+                .members(["stroll", "saunter"])
+                .definition("walk leisurely")
+                .relation("hypernym", &v(61001)),
+        )
+        .synset(
+            synset(61012, 'v')
+                .members(["amble", "mosey"])
+                .definition("walk slowly")
+                .relation("hypernym", &v(61001)),
+        )
+        .synset(
+            synset(61013, 'v')
+                .members(["trudge", "slog"])
+                .definition("walk heavily")
+                .relation("hypernym", &v(61001)),
+        )
+        .synset(
+            synset(61014, 'v')
+                .members(["accompany", "escort"])
+                .definition("go or travel along with")
+                .relation("hyponym", &v(61002)),
+        )
+        .synset(
+            synset(61020, 'n')
+                .members(["locomotion", "travel"])
+                .definition("self-propelled movement")
+                .relation("hyponym", &n(61003))
+                .relation("hyponym", &n(61023)),
+        )
+        .synset(
+            synset(61021, 'n')
+                .members(["stroll", "saunter"])
+                .definition("a leisurely walk")
+                .relation("hypernym", &n(61003)),
+        )
+        .synset(
+            synset(61022, 'n')
+                .members(["hike", "hiking", "tramp"])
+                .definition("a long walk for exercise")
+                .relation("hypernym", &n(61003)),
+        )
+        .synset(
+            synset(61023, 'n')
+                .members(["run", "running"])
+                .definition("the act of running")
+                .relation("hypernym", &n(61020)),
+        )
+        // --- sad --------------------------------------------------------------------------------
+        .synset(
+            synset(62001, 'a')
+                .member("sad")
+                .definition("experiencing or showing sorrow")
+                .relation("similar", &s(62010))
+                .relation("also", &a(62011)),
+        )
+        .synset(
+            synset(62002, 's')
+                .members(["sad", "deplorable"])
+                .definition("bad; unfortunate"),
+        )
+        .synset(
+            synset(62010, 's')
+                .members(["sorrowful", "doleful"])
+                .definition("full of sorrow")
+                .relation("similar", &a(62001)),
+        )
+        .synset(
+            synset(62011, 'a')
+                .members(["melancholy", "melancholic"])
+                .definition("characterized by gloom"),
+        )
+        .synset(
+            synset(62012, 'a')
+                .members(["blue", "down"])
+                .definition("low in spirits"),
+        )
+        .synset(
+            synset(62013, 'a')
+                .member("glad")
+                .definition("showing pleasure"),
+        )
+        .entry(
+            lex_entry("sad", 'a')
+                .sense_relation(&a(62001), "also", "blue", &a(62012))
+                .sense_relation(&a(62001), "antonym", "glad", &a(62013))
+                .sense_relation(&a(62001), "derivation", "melancholy", &a(62011)),
+        )
+        // --- jewelry ----------------------------------------------------------------------------
+        .synset(
+            synset(63001, 'n')
+                .members(["jewelry", "jewellery"])
+                .definition("an adornment worn on the body")
+                .relation("hyponym", &n(63002))
+                .relation("hyponym", &n(63003))
+                .relation("hyponym", &n(63004))
+                .relation("instance_hyponym", &n(63006)),
+        )
+        .synset(
+            synset(63002, 'n')
+                .member("necklace")
+                .definition("jewelry worn around the neck")
+                .relation("hypernym", &n(63001))
+                .relation("hyponym", &n(63007)),
+        )
+        .synset(
+            synset(63003, 'n')
+                .members(["bracelet", "bangle"])
+                .definition("jewelry worn around the wrist")
+                .relation("hypernym", &n(63001)),
+        )
+        .synset(
+            synset(63004, 'n')
+                .members(["ring", "band"])
+                .definition("jewelry worn on a finger")
+                .relation("hypernym", &n(63001)),
+        )
+        .synset(
+            synset(63005, 'n')
+                .members(["brooch", "breastpin"])
+                .definition("jewelry pinned to clothing")
+                .relation("hypernym", &n(63001)),
+        )
+        .synset(
+            synset(63006, 'n')
+                .member("Hope Diamond")
+                .definition("a famous blue diamond")
+                .relation("instance_hypernym", &n(63001)),
+        )
+        .synset(
+            synset(63007, 'n')
+                .members(["choker", "collar", "dog collar"])
+                .definition("a necklace worn tight around the throat")
+                .relation("hypernym", &n(63002)),
+        );
+    // --- sibling cap ----------------------------------------------------------------------------
+    for (parent, base, kids, prefix) in [
+        ("kindparent", 64000, 26u32, "kind"),
+        ("sortparent", 65000, 25u32, "sort"),
+    ] {
+        let mut p = synset(base, 'n')
+            .member(parent)
+            .definition(&format!("a parent with {kids} kinds"));
+        for i in 1..=kids {
+            p = p.relation("hyponym", &n(base + i));
+        }
+        lex = lex.synset(p);
+        for i in 1..=kids {
+            lex = lex.synset(
+                synset(base + i, 'n')
+                    .member(&format!("{prefix}{i:02}"))
+                    .definition(&format!("{prefix} number {i}"))
+                    .relation("hypernym", &n(base)),
+            );
+        }
+    }
+    lex.build()
+}
+
+/// A small lexicon for the quality rules (SPEC "Synonyms view": "Not a term", "Moby and parts
+/// of speech"), to import with [`crate::kaikki::quality_corpus`] and
+/// [`crate::moby::quality_moby`]:
+///
+/// - `fast` (adj) "acting or moving quickly": members fast, rapid, quick, swift.
+/// - `fast` (verb) "abstain from eating": members fast, abstain, starve.
+/// - `lamp` (noun) "an artificial source of visible illumination": members lamp and
+///   `lamp: archaic` (not a term: it gives no relation rows), hyponym "a lamp that burns fuel"
+///   (oil lamp, gas lamp, arc lamp).
+pub fn quality_lexicon() -> String {
+    let n = |k: u32| synset_id(k, 'n');
+    lexicon()
+        .synset(
+            synset(71001, 'a')
+                .members(["fast", "rapid", "quick", "swift"])
+                .definition("acting or moving quickly"),
+        )
+        .synset(
+            synset(71002, 'v')
+                .members(["fast", "abstain", "starve"])
+                .definition("abstain from eating"),
+        )
+        .synset(
+            synset(72001, 'n')
+                .members(["lamp", "lamp: archaic"])
+                .definition("an artificial source of visible illumination")
+                .relation("hyponym", &n(72002)),
+        )
+        .synset(
+            synset(72002, 'n')
+                .members(["oil lamp", "gas lamp", "arc lamp"])
+                .definition("a lamp that burns fuel")
+                .relation("hypernym", &n(72001)),
+        )
         .build()
 }
 

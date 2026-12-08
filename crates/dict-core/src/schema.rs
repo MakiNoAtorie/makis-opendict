@@ -21,13 +21,19 @@
 //!   so an entry's inflection table is one range scan and needs no index. `form_fold` is NULL
 //!   when it equals `form` (most forms are already folded); `forms_fold` indexes
 //!   `coalesce(form_fold, form)`, and lookups must use that exact expression.
+//!
+//! # `relations`: synonyms and related words of English entries
+//! Clustered on `(entry_id, ord)` (WITHOUT ROWID): an entry's rows are one range scan in display
+//! order (`ord`, SPEC "Synonyms view"), with no index. Group labels (synset definitions shared
+//! by every member of a synset, Wiktionary sense labels) are stored once in `rel_labels` and
+//! referenced by `label_id`. The importer assigns label ids in sorted `label` order.
 
 use rusqlite::Connection;
 
 use crate::Error;
 
 /// Version of the `dict.db` schema. The app refuses a DB whose `meta.schema_version` differs.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 // The DDL lives in macros so `DICT_SCHEMA` can be a compile-time `concat!` of the two parts.
 macro_rules! tables_ddl {
@@ -61,9 +67,16 @@ CREATE VIEW forms_flat AS                                  -- one row per (form,
   SELECT f.form, coalesce(f.form_fold, f.form) AS form_fold, f.entry_id,
          nullif(t.tags, '') AS tags
   FROM forms f JOIN taggroups g ON g.id = f.taggroup JOIN tagsets t ON t.id = g.tagset;
-CREATE TABLE relations(entry_id INTEGER NOT NULL, sense_id INTEGER, kind TEXT NOT NULL,  -- 'syn' | 'ant'
-  sense_label TEXT,                                        -- wikt: sense label; oewn: synset definition
-  term TEXT NOT NULL, source TEXT NOT NULL);               -- 'oewn' | 'wikt'
+CREATE TABLE rel_labels(id INTEGER PRIMARY KEY,          -- ids follow `label` order
+  label TEXT NOT NULL UNIQUE);                             -- each relation group label once
+CREATE TABLE relations(entry_id INTEGER NOT NULL,
+  ord INTEGER NOT NULL,                                    -- display order within the entry
+  sense_id INTEGER,                                        -- NULL: not attached to a sense
+  kind TEXT NOT NULL,                                      -- dict_core::RelationKind
+  label_id INTEGER,                                        -- rel_labels: wikt sense label; oewn, moby: synset definition
+  term TEXT NOT NULL, source TEXT NOT NULL,                -- 'oewn' | 'wikt' | 'moby'
+  flags INTEGER NOT NULL DEFAULT 0,                        -- dict_core::REL_FLAG_*
+  PRIMARY KEY(entry_id, ord)) WITHOUT ROWID;
 CREATE VIRTUAL TABLE gloss_fts USING fts5(gloss, content='senses', content_rowid='id',
   tokenize='unicode61 remove_diacritics 2');
 "
@@ -80,7 +93,6 @@ CREATE INDEX translations_entry ON translations(entry_id);
 CREATE INDEX translations_sense ON translations(sense_id);
 CREATE INDEX translations_lang_fold ON translations(target_lang, term_fold);
 CREATE INDEX forms_fold ON forms(coalesce(form_fold, form));
-CREATE INDEX relations_entry ON relations(entry_id);
 "
     };
 }
@@ -146,7 +158,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(v.parse::<i64>().unwrap(), SCHEMA_VERSION);
-        assert_eq!(v, "2");
+        assert_eq!(v, "3");
     }
 
     #[test]
@@ -163,7 +175,7 @@ mod tests {
         };
         assert_eq!(count(&conn), 0);
         create_dict_indexes(&conn).unwrap();
-        assert_eq!(count(&conn), 8);
+        assert_eq!(count(&conn), 7);
     }
 
     #[test]
@@ -245,12 +257,30 @@ mod tests {
             columns(&conn, "relations"),
             [
                 c("entry_id", true),
+                c("ord", true),
                 c("sense_id", false),
                 c("kind", true),
-                c("sense_label", false),
+                c("label_id", false),
                 c("term", true),
                 c("source", true),
+                c("flags", true),
             ]
+        );
+        assert_eq!(
+            columns(&conn, "rel_labels"),
+            [c("id", false), c("label", true)]
+        );
+        // Clustered on its primary key: no rowid, no index needed.
+        let sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'relations'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            sql.contains("PRIMARY KEY(entry_id, ord)) WITHOUT ROWID"),
+            "{sql}"
         );
         create_dict_indexes(&conn).unwrap();
         let idx: Vec<String> = conn

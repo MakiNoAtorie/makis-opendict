@@ -31,6 +31,10 @@ pub(crate) struct RawEntry {
     pub translations: Vec<RawTranslation>,
     pub synonyms: Vec<RawRelated>,
     pub antonyms: Vec<RawRelated>,
+    pub hyponyms: Vec<RawRelated>,
+    pub hypernyms: Vec<RawRelated>,
+    pub coordinate_terms: Vec<RawRelated>,
+    pub related: Vec<RawRelated>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -45,6 +49,10 @@ pub(crate) struct RawSense {
     pub translations: Vec<RawTranslation>,
     pub synonyms: Vec<RawRelated>,
     pub antonyms: Vec<RawRelated>,
+    pub hyponyms: Vec<RawRelated>,
+    pub hypernyms: Vec<RawRelated>,
+    pub coordinate_terms: Vec<RawRelated>,
+    pub related: Vec<RawRelated>,
 }
 
 /// A `translations` item. `sense` is the translation-table label, not a gloss.
@@ -78,7 +86,7 @@ impl RawEntry {
     }
 }
 
-/// A `synonyms`/`antonyms` item.
+/// A `synonyms`/`antonyms`/`hyponyms`/`hypernyms`/`coordinate_terms`/`related` item.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct RawRelated {
@@ -206,6 +214,28 @@ mod tests {
         assert_eq!(e.synonyms[0].word.as_deref(), Some("hound"));
         assert_eq!(e.senses[0].antonyms[0].sense.as_deref(), Some("s"));
         assert!(!e.senses[0].translations[0].is_spanish());
+    }
+
+    #[test]
+    fn new_relation_fields_parse() {
+        let e: RawEntry = serde_json::from_str(
+            r#"{"hyponyms":[{"word":"puppy"}],"hypernyms":[{"word":"canine","sense":"animal"}],
+                "coordinate_terms":[{"word":"cat"}],"related":[{"word":"doggy"}],
+                "derived":[{"word":"dogfight"}],
+                "senses":[{"glosses":["g"],"hyponyms":[{"word":"hound"}],
+                           "hypernyms":[{"word":"mammal"}],"coordinate_terms":[{"word":"wolf"}],
+                           "related":[{"word":"kennel"}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(e.hyponyms[0].word.as_deref(), Some("puppy"));
+        assert_eq!(e.hypernyms[0].sense.as_deref(), Some("animal"));
+        assert_eq!(e.coordinate_terms[0].word.as_deref(), Some("cat"));
+        assert_eq!(e.related[0].word.as_deref(), Some("doggy"));
+        let s = &e.senses[0];
+        assert_eq!(s.hyponyms[0].word.as_deref(), Some("hound"));
+        assert_eq!(s.hypernyms[0].word.as_deref(), Some("mammal"));
+        assert_eq!(s.coordinate_terms[0].word.as_deref(), Some("wolf"));
+        assert_eq!(s.related[0].word.as_deref(), Some("kennel"));
     }
 
     #[test]

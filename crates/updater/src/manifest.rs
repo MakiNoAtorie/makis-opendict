@@ -239,10 +239,11 @@ mod tests {
     fn embedded_sources_toml_parses() {
         let sources = Sources::embedded();
         let ids: Vec<_> = sources.sources.iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(ids, ["kaikki-raw", "oewn"]);
+        assert_eq!(ids, ["kaikki-raw", "oewn", "moby"]);
         assert_eq!(sources.sources[0].filter.as_deref(), Some("kaikki-es-en"));
         assert_eq!(sources.sources[0].file, "kaikki-es-en.jsonl.gz");
         assert!(sources.sources[1].filter.is_none());
+        assert!(sources.sources[2].filter.is_none());
     }
 
     #[test]

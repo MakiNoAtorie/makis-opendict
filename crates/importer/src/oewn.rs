@@ -7,12 +7,15 @@
 //! # What is kept
 //! - `LexicalEntry`: the `Lemma` (`writtenForm`, `partOfSpeech` mapped n→noun, v→verb,
 //!   a/s→adj, r→adv), its `Pronunciation`s (the US one preferred, else the first), the number
-//!   of `Form`s (counted only), and each `Sense`'s synset with its `SenseRelation
-//!   relType="antonym"` targets (sense ids, resolved to the target sense's entry).
-//! - `Synset`: id, `members` (entry ids, in order) and the first `Definition`.
+//!   of `Form`s (counted only), and each `Sense`'s synset with its `SenseRelation`
+//!   targets of type `antonym`, and of type `also` or `similar` (sense ids, resolved to the
+//!   target sense's entry).
+//! - `Synset`: id, `members` (entry ids, in order), the first `Definition`, and the targets of
+//!   its `SynsetRelation`s of type `similar` or `also` (together), `hyponym` and `hypernym`.
+//!   `instance_hyponym`/`instance_hypernym` are not kept (SPEC "Synonyms view").
 //!
-//! Everything else (other relation types, `SynsetRelation`s, examples, `SyntacticBehaviour`,
-//! ILI, `dc:*` attributes) is ignored.
+//! Everything else (other relation types, examples, `SyntacticBehaviour`, ILI, `dc:*`
+//! attributes) is ignored.
 //!
 //! Entries with the same (lemma, mapped pos) are grouped: an `a` entry and an `s`-sense of the
 //! same lemma are one adjective, as are OEWN's rare duplicate entries for homographs.
@@ -41,6 +44,8 @@ pub(crate) struct OSense {
     pub synset: u32,
     /// Lemma group indices ([`Oewn::groups`]) of the antonym targets.
     pub antonyms: Vec<u32>,
+    /// Lemma group indices of the `also`/`similar` sense relation targets.
+    pub similar: Vec<u32>,
 }
 
 /// All lexical entries with one (lemma, mapped pos).
@@ -59,6 +64,12 @@ pub(crate) struct OSynset {
     /// Member groups, in `members` order.
     pub members: Vec<u32>,
     pub definition: Option<Arc<str>>,
+    /// Synset indices of the `similar` and `also` targets, in file order.
+    pub similar: Vec<u32>,
+    /// Synset indices of the `hyponym` targets (not `instance_hyponym`), in file order.
+    pub hyponyms: Vec<u32>,
+    /// Synset indices of the `hypernym` targets (not `instance_hypernym`), in file order.
+    pub hypernyms: Vec<u32>,
 }
 
 /// The parsed lexicon.
@@ -110,6 +121,26 @@ struct RawLexSense {
     id: String,
     synset: String,
     antonyms: Vec<String>,
+    similar: Vec<String>,
+}
+
+/// A kept `SynsetRelation` type.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SynRel {
+    Similar,
+    Hyponym,
+    Hypernym,
+}
+
+impl SynRel {
+    fn parse(rel_type: &str) -> Option<Self> {
+        match rel_type {
+            "similar" | "also" => Some(Self::Similar),
+            "hyponym" => Some(Self::Hyponym),
+            "hypernym" => Some(Self::Hypernym),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -117,6 +148,7 @@ struct RawSynset {
     id: String,
     members: Vec<String>,
     definition: Option<String>,
+    relations: Vec<(SynRel, String)>,
 }
 
 /// Which text is being collected.
@@ -255,15 +287,33 @@ pub(crate) fn parse<R: std::io::BufRead>(
                                 id,
                                 synset,
                                 antonyms: Vec::new(),
+                                similar: Vec::new(),
                             });
                         }
                     }
                     "SenseRelation" => {
-                        if attr(e, "relType", path, pos)?.as_deref() == Some("antonym")
+                        let rel = attr(e, "relType", path, pos)?;
+                        let antonym = rel.as_deref() == Some("antonym");
+                        let similar = matches!(rel.as_deref(), Some("also" | "similar"));
+                        if (antonym || similar)
                             && let Some(s) = cur_entry.as_mut().and_then(|le| le.senses.last_mut())
                             && let Some(t) = attr(e, "target", path, pos)?
                         {
-                            s.antonyms.push(t);
+                            if antonym {
+                                s.antonyms.push(t);
+                            } else {
+                                s.similar.push(t);
+                            }
+                        }
+                    }
+                    "SynsetRelation" => {
+                        if let Some(rel) = attr(e, "relType", path, pos)?
+                            .as_deref()
+                            .and_then(SynRel::parse)
+                            && let Some(s) = cur_synset.as_mut()
+                            && let Some(t) = attr(e, "target", path, pos)?
+                        {
+                            s.relations.push((rel, t));
                         }
                     }
                     "Synset" => {
@@ -277,6 +327,7 @@ pub(crate) fn parse<R: std::io::BufRead>(
                             id,
                             members,
                             definition: None,
+                            relations: Vec::new(),
                         };
                         if empty {
                             synsets.push(s);
@@ -432,11 +483,22 @@ fn build(entries: Vec<RawLexEntry>, synsets: Vec<RawSynset>, counters: &mut Coun
                     None => bump(counters, "oewn.antonyms.unknown_target"),
                 }
             }
+            let mut similar = Vec::new();
+            for t in &s.similar {
+                match sense_group.get(t.as_str()) {
+                    Some(&tg) => similar.push(tg),
+                    None => bump(counters, "oewn.sense_similar.unknown_target"),
+                }
+            }
             match group.senses.iter_mut().find(|x| x.synset == syn) {
-                Some(x) => x.antonyms.extend(antonyms),
+                Some(x) => {
+                    x.antonyms.extend(antonyms);
+                    x.similar.extend(similar);
+                }
                 None => group.senses.push(OSense {
                     synset: syn,
                     antonyms,
+                    similar,
                 }),
             }
         }
@@ -453,14 +515,67 @@ fn build(entries: Vec<RawLexEntry>, synsets: Vec<RawSynset>, counters: &mut Coun
                     None => bump(counters, "oewn.members.unknown_entry"),
                 }
             }
+            let mut similar = Vec::new();
+            let mut hyponyms = Vec::new();
+            let mut hypernyms = Vec::new();
+            for (rel, t) in &s.relations {
+                let Some(&ti) = synset_idx.get(t.as_str()) else {
+                    bump(counters, "oewn.synset_relations.unknown_target");
+                    continue;
+                };
+                let v = match rel {
+                    SynRel::Similar => &mut similar,
+                    SynRel::Hyponym => &mut hyponyms,
+                    SynRel::Hypernym => &mut hypernyms,
+                };
+                if !v.contains(&ti) {
+                    v.push(ti);
+                }
+            }
             OSynset {
                 members,
                 definition: s.definition.as_deref().map(Arc::from),
+                similar,
+                hyponyms,
+                hypernyms,
             }
         })
         .collect();
+    symmetrize_hypernyms(&mut oewn.synsets, counters);
     bump_by(counters, "oewn.lemma_groups", oewn.groups.len() as u64);
     oewn
+}
+
+/// Makes `hypernym` and `hyponym` mirror each other: the real file lists both directions, but
+/// a link given in one direction only is still honoured (`oewn.hypernyms.mirrored`), so sibling
+/// caps and neighbourhoods never depend on which side was written.
+fn symmetrize_hypernyms(synsets: &mut [OSynset], counters: &mut Counters) {
+    let mut add: Vec<(u32, bool, u32)> = Vec::new();
+    for (i, s) in synsets.iter().enumerate() {
+        let i = i as u32;
+        for &h in &s.hypernyms {
+            if !synsets[h as usize].hyponyms.contains(&i) {
+                add.push((h, true, i));
+            }
+        }
+        for &t in &s.hyponyms {
+            if !synsets[t as usize].hypernyms.contains(&i) {
+                add.push((t, false, i));
+            }
+        }
+    }
+    bump_by(counters, "oewn.hypernyms.mirrored", add.len() as u64);
+    for (at, hyponym, other) in add {
+        let s = &mut synsets[at as usize];
+        let v = if hyponym {
+            &mut s.hyponyms
+        } else {
+            &mut s.hypernyms
+        };
+        if !v.contains(&other) {
+            v.push(other);
+        }
+    }
 }
 
 #[cfg(test)]

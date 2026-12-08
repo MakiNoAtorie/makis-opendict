@@ -4,13 +4,16 @@
 //! # Pipeline
 //! 0. **OEWN**: stream-parse `english-wordnet-2025.xml.gz` ([`oewn`]) into a compact in-memory
 //!    lexicon. The English handler needs it to decide which headwords to keep. A missing file is
-//!    allowed: the import runs without OEWN and records `source.oewn.status = missing`.
+//!    allowed: the import runs without OEWN and records `source.oewn.status = missing`. Then
+//!    the **Moby Thesaurus** ([`moby`], same progress phase), also optional
+//!    (`source.moby.status = missing`); a file cut off mid-line is [`Error::Moby`].
 //! 1. **Stream** `kaikki-es-en.jsonl.gz` once (`MultiGzDecoder`, one line at a time). Each line
 //!    is first parsed for its top-level `lang_code` only ([`kaikki::LangProbe`]) and handed to
 //!    the language handler for that code (`es` or `en`, in [`handle_line`]). Handlers fill one
 //!    shared in-memory [`store::Store`].
-//! 2. **Finalize**: match English translation/synonym labels to senses, add OEWN relations and
-//!    OEWN-only entries, deduplicate ([`en::finish`]); resolve form→lemma links against all
+//! 2. **Finalize**: match English translation/relation labels to senses, add OEWN relations
+//!    and OEWN-only entries, attach the Moby terms to OEWN senses, order and deduplicate the
+//!    relations ([`en::finish`], [`relations`]); resolve form→lemma links against all
 //!    headwords, following chains through form-only words up to 3 links (`Resolver` in
 //!    [`store`]); assign entry ids in sorted order.
 //! 3. **Write** `<out>.tmp`: bulk-load pragmas, tables and indexes, the entries with their
@@ -21,11 +24,16 @@
 //!    close; then rename atomically to `out`.
 //!
 //! # Memory
-//! Peak RSS on the 2026-10-30 dump is ~780 MB (phys footprint ~715 MB). What keeps it there:
-//! entries are written and dropped before the `forms` rows are built and sorted; `forms` and
-//! lemma-link text lives in a chunked string arena ([`store::StrArena`]); the entry dedupe
-//! index stores hashes, not key copies; tags are interned; indexes are created before the
-//! load (see [`writer::Writer::create`]).
+//! There is no hard limit (SPEC "Architecture"); the peak is measured and recorded. On the
+//! 2026-10-30 dump with OEWN 2025 and the Moby Thesaurus it is ~950 MB max RSS (phys footprint
+//! ~830 MB), measured after the CP8 quality round (2026-12-08; the whole import took ~30 s on
+//! an Apple-silicon Mac). What keeps it there: entries are written and dropped before the `forms` rows are built and
+//! sorted; `forms` and lemma-link text lives in a chunked string arena ([`store::StrArena`]);
+//! the entry dedupe index stores hashes, not key copies; tags are interned; relation rows are
+//! 16 bytes with interned terms and labels ([`store::Interner`], arena-backed) and are appended
+//! with exact reservations; WordNet is dropped as soon as the Moby terms are attached, Moby as
+//! soon as the relations are ordered;
+//! indexes are created before the load (see [`writer::Writer::create`]).
 //!
 //! On any error or cancel the `.tmp` is removed and an existing `out` is untouched. An import
 //! that produced no entries at all, or none for a language the dump has lines for (an empty
@@ -41,10 +49,14 @@ mod es;
 mod gloss;
 mod kaikki;
 mod matcher;
+mod moby;
 mod oewn;
+mod offensive;
+mod relations;
 pub mod sample;
 pub mod sources;
 mod store;
+mod terms;
 mod writer;
 
 use std::collections::BTreeMap;
@@ -63,7 +75,8 @@ const LINE_CHUNK: u64 = 10_000;
 /// What to import and where to write it.
 #[derive(Debug, Clone)]
 pub struct ImportOptions {
-    /// Holds `kaikki-es-en.jsonl.gz`, and optionally `manifest.toml` and the OEWN file.
+    /// Holds `kaikki-es-en.jsonl.gz`, and optionally `manifest.toml`, the OEWN file and the
+    /// Moby Thesaurus.
     pub data_dir: PathBuf,
     /// The final `dict.db` path. Written via `<out>.tmp` and an atomic rename.
     pub out: PathBuf,
@@ -123,6 +136,14 @@ pub enum Error {
     /// The OEWN file is not well-formed WN-LMF XML (or its gzip stream is corrupt).
     #[error("{path}: invalid WordNet XML: {message}")]
     Xml { path: PathBuf, message: String },
+    /// The Moby Thesaurus file is unusable: truncated (its last line has no newline), empty,
+    /// or not UTF-8.
+    #[error("{path}: invalid Moby Thesaurus file at line {line}: {message}")]
+    Moby {
+        path: PathBuf,
+        line: u64,
+        message: String,
+    },
     #[error("sqlite: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error(transparent)]
@@ -279,21 +300,31 @@ fn run(
 ) -> Result<ImportStats, Error> {
     let kaikki = sources::source(sources::KAIKKI_ID);
     let wordnet = sources::source(sources::OEWN_ID);
+    let thesaurus = sources::source(sources::MOBY_ID);
     let oewn_path = opts.data_dir.join(&wordnet.file);
     let oewn_present = oewn_path
         .try_exists()
         .map_err(|e| Error::io(&oewn_path, e))?;
+    let moby_path = opts.data_dir.join(&thesaurus.file);
+    let moby_present = moby_path
+        .try_exists()
+        .map_err(|e| Error::io(&moby_path, e))?;
     let mut used = vec![kaikki.clone()];
     if oewn_present {
         used.push(wordnet.clone());
     }
+    if moby_present {
+        used.push(thesaurus.clone());
+    }
     // Read the manifest before the long pass, so a corrupt one fails fast.
     let mut source_rows = sources::source_meta(&opts.data_dir, &used)?;
-    if !oewn_present {
-        source_rows.push((
-            dict_core::meta_keys::source_key(&wordnet.id, "status"),
-            "missing".into(),
-        ));
+    for (present, s) in [(oewn_present, &wordnet), (moby_present, &thesaurus)] {
+        if !present {
+            source_rows.push((
+                dict_core::meta_keys::source_key(&s.id, "status"),
+                "missing".into(),
+            ));
+        }
     }
 
     let mut stats = ImportStats::default();
@@ -307,12 +338,23 @@ fn run(
     if cancel.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
     }
+    let moby = if moby_present {
+        Some(moby::read(&moby_path, &mut counters, progress, cancel)?)
+    } else {
+        None
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled);
+    }
     let path = opts.data_dir.join(&kaikki.file);
     let lang_lines;
     (stats.lines_read, lang_lines) = stream_kaikki(
         &path,
         &mut store,
-        oewn.as_ref(),
+        Lexicons {
+            oewn: oewn.as_ref(),
+            moby: moby.as_ref(),
+        },
         &mut stats.skipped,
         &mut counters,
         progress,
@@ -327,8 +369,7 @@ fn run(
         lines_read: stats.lines_read,
         ..Progress::default()
     });
-    en::finish(&mut store, oewn.as_ref(), &mut counters);
-    drop(oewn);
+    en::finish(&mut store, oewn, moby, &mut counters);
     if cancel.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
     }
@@ -346,10 +387,13 @@ fn run(
         order,
         folds,
         tags,
+        rel_terms,
+        rel_labels,
         forms,
     } = model;
-    let (mut rows, by_source) = w.insert_entries(&entries, &order, &folds, &tags)?;
-    drop((entries, order, folds));
+    let (mut rows, by_source) =
+        w.insert_entries(&entries, &order, &folds, &tags, (&rel_terms, &rel_labels))?;
+    drop((entries, order, folds, rel_terms, rel_labels));
     let forms = forms.build(&mut counters);
     let tables = forms.tables(&tags);
     let form_rows = w.insert_forms(&forms, &tables, &tags)?;
@@ -360,7 +404,7 @@ fn run(
     }
     stats.rows = rows.into_iter().map(|(t, n)| (t.to_owned(), n)).collect();
     for (k, n) in by_source {
-        counters.insert(k.to_owned(), n);
+        counters.insert(k, n);
     }
     stats.counters = counters;
     let mut meta = stats.meta_rows();
@@ -411,6 +455,13 @@ fn check_not_empty(
     Ok(())
 }
 
+/// The optional word lists read before the dump, which the English handler consults.
+#[derive(Clone, Copy)]
+struct Lexicons<'a> {
+    oewn: Option<&'a oewn::Oewn>,
+    moby: Option<&'a moby::Moby>,
+}
+
 /// Counts bytes read from the compressed file, for progress.
 struct Counting<R> {
     inner: R,
@@ -430,7 +481,7 @@ impl<R: Read> Read for Counting<R> {
 fn stream_kaikki(
     path: &Path,
     store: &mut Store,
-    oewn: Option<&oewn::Oewn>,
+    lex: Lexicons<'_>,
     skipped: &mut BTreeMap<String, u64>,
     counters: &mut Counters,
     progress: &mut dyn FnMut(Progress),
@@ -465,7 +516,7 @@ fn stream_kaikki(
             break;
         }
         n += 1;
-        if let Some(reason) = handle_line(&line, store, oewn, counters, &mut lang_lines) {
+        if let Some(reason) = handle_line(&line, store, lex, counters, &mut lang_lines) {
             bump(skipped, reason);
         }
         if n.is_multiple_of(LINE_CHUNK) {
@@ -483,7 +534,7 @@ fn stream_kaikki(
 fn handle_line(
     line: &[u8],
     store: &mut Store,
-    oewn: Option<&oewn::Oewn>,
+    lex: Lexicons<'_>,
     counters: &mut Counters,
     lang_lines: &mut LangLines,
 ) -> Option<&'static str> {
@@ -505,7 +556,7 @@ fn handle_line(
         Some(en::LANG) => {
             lang_lines.en += 1;
             match serde_json::from_slice::<kaikki::RawEntry>(line) {
-                Ok(entry) => en::handle(entry, store, oewn, counters),
+                Ok(entry) => en::handle(entry, store, lex.oewn, lex.moby, counters),
                 Err(_) => Some("parse_error"),
             }
         }

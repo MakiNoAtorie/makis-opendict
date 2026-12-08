@@ -96,9 +96,11 @@ pub(crate) const EXAMPLES: &str = "SELECT x.sense_id, x.text, x.translation \
 pub(crate) const TRANSLATIONS: &str = "SELECT sense_id, sense_label, target_lang, term, tags, \
      source FROM translations WHERE entry_id = ?1 ORDER BY rowid";
 
-/// Entry view: every relation row of the entry, in import order.
-pub(crate) const RELATIONS: &str = "SELECT sense_id, kind, sense_label, term, source \
-     FROM relations WHERE entry_id = ?1 ORDER BY rowid";
+/// Entry view: every relation row of the entry, in display order (`ord`), with its group
+/// label from `rel_labels`.
+pub(crate) const RELATIONS: &str = "SELECT r.sense_id, r.kind, l.label, r.term, r.source, r.flags \
+     FROM relations r LEFT JOIN rel_labels l ON l.id = r.label_id \
+     WHERE r.entry_id = ?1 ORDER BY r.ord";
 
 /// [`crate::Dict::find_entries`]: the entries of a `(lang, word, pos)` key (`?1`, folded
 /// word `?2`, word `?3`, pos `?4`); the folded word drives the `entries(lang, word_fold)` index.

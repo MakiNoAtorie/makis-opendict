@@ -3,7 +3,7 @@
 //!
 //! With `--db <path>` the dictionary is copied into the app (`Contents/Resources/dict.db`)
 //! before signing, so the signature seals it. That app is for the dmg (`cargo xtask dmg`): no
-//! zip is made then, because the no-DB zip is the small distribution and a 300 MB zip would
+//! zip is made then, because the no-DB zip is the small distribution and a 480 MB zip would
 //! only be a second, worse copy of the dmg. The published `target/dist/makis-opendict.app`
 //! does contain the DB in that case.
 //!
@@ -455,7 +455,7 @@ pub fn readme_text(version: &str, bundled_db: bool) -> String {
         "3. The dictionary
    The dictionary data (dict.db) is already inside the app, so there is nothing to download
    and the app works offline from the first start. Later, Settings > \"Update database...\"
-   downloads fresh open data (about 3 GB, streamed; about 1.5 GB of free disk space is
+   downloads fresh open data (about 3 GB, streamed; about 2 GB of free disk space is
    needed; at typical server speeds this takes around an hour) and builds a new dict.db in
    the data folder:
        ~/Library/Application Support/makis-opendict
@@ -470,7 +470,7 @@ pub fn readme_text(version: &str, bundled_db: bool) -> String {
      (or into the folder that contains makis-opendict.app), or
    - click \"Download dictionary...\" on the screen the app shows when it has no
      dictionary (later updates: Settings > \"Update database...\"). It downloads the open
-     data (about 3 GB, streamed; about 1.5 GB of free disk space is needed) and builds
+     data (about 3 GB, streamed; about 2 GB of free disk space is needed) and builds
      dict.db in the data folder above. At typical server speeds this takes around an hour."
     };
     format!(
@@ -588,6 +588,28 @@ mod tests {
             "About screen",
         ] {
             assert!(r.contains(needle), "readme lacks {needle}");
+        }
+    }
+
+    /// The READ ME's download and disk figures are the ones the app's update dialog shows.
+    #[test]
+    fn readme_figures_match_the_update_dialog() {
+        let gb = |bytes: u64| (bytes as f64 / 1e9).round() as u64;
+        let want = format!(
+            "about {} GB, streamed; about {} GB of free disk space",
+            gb(updater::APPROX_DOWNLOAD_BYTES),
+            gb(updater::APPROX_DISK_NEEDED_BYTES)
+        );
+        for bundled in [false, true] {
+            // The text wraps lines, so compare with whitespace collapsed.
+            let r = readme_text("0.1.0", bundled)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                r.contains(&want),
+                "bundled={bundled}: no {want:?} in the READ ME"
+            );
         }
     }
 

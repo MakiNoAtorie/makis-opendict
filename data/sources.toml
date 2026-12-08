@@ -23,3 +23,15 @@ license = "CC-BY 4.0"
 homepage = "https://github.com/globalwordnet/english-wordnet"
 attribution = "Open English WordNet contributors (globalwordnet/english-wordnet)"
 used_for = ["en-synonyms"]
+
+[[source]]
+id = "moby"
+name = "Moby Thesaurus II"
+# Gutenberg's own copy (www.gutenberg.org/files/3202/files/mthesaur.txt) answers 503 for this file
+# and its mirrors are slow; this mirror has the same content (plus a final newline and one repaired line).
+url = "https://raw.githubusercontent.com/words/moby/master/words.txt"
+file = "moby-thesaurus.txt"
+license = "Public domain"
+homepage = "https://www.gutenberg.org/ebooks/3202"
+attribution = "Grady Ward, Moby Thesaurus II (placed in the public domain, Project Gutenberg #3202)"
+used_for = ["en-synonyms"]

@@ -38,10 +38,14 @@ use serde_json::{Map, Value, json};
 
 mod corpus;
 mod english;
+mod quality;
+mod relations;
 mod synthetic;
 
 pub use corpus::{noise_lines, spanish_corpus};
 pub use english::english_corpus;
+pub use quality::quality_corpus;
+pub use relations::relations_corpus;
 pub use synthetic::{synthetic, synthetic_english, synthetic_spanish};
 
 fn strings<S: AsRef<str>>(items: impl IntoIterator<Item = S>) -> Vec<String> {

@@ -7,7 +7,9 @@ use rusqlite::{Connection, params};
 
 use dict_core::fold;
 
-use crate::store::{EntryData, Finalized, FormTables, Forms, RelSource, TagInterner};
+use crate::store::{
+    EntryData, Finalized, FormTables, Forms, Interner, RelKind, RelSource, TagInterner,
+};
 use crate::{Error, Phase, Progress};
 
 /// Rows between cancel checks / progress reports while inserting.
@@ -70,6 +72,9 @@ fn built_at_value(source_date_epoch: Option<&str>, now: u64) -> String {
 /// Row counts per table, in table order.
 pub(crate) type RowCounts = Vec<(&'static str, u64)>;
 
+/// Relation sources, in the order their counters are written.
+const REL_SOURCES: [RelSource; 3] = [RelSource::Oewn, RelSource::Wiktionary, RelSource::Moby];
+
 impl<'a> Writer<'a> {
     /// Opens a new DB at `path` (which must not exist) with bulk-load pragmas and the tables.
     pub fn create(
@@ -110,19 +115,30 @@ impl<'a> Writer<'a> {
     }
 
     /// Inserts entries, senses, examples, translations and relations, in entry id order. Returns
-    /// the row counts per table and per source (`translations.<source>`, `relations.<source>`).
+    /// the row counts per table and per source (`translations.<source>`, `relations.<source>`)
+    /// and per relation source and kind (`relations.<source>.<kind>`, every pair, 0 included),
+    /// and the rows flagged offensive (`relations.offensive`; `relations.flags`, see
+    /// [`crate::offensive`]).
+    /// `rel` holds the relation terms and labels. Writes `rel_labels` first: only the labels the
+    /// relation rows use, with ids in sorted `label` order (so the ids do not depend on the order
+    /// the labels were met in).
     pub fn insert_entries(
         &mut self,
         entries: &[EntryData],
         order: &[u32],
         folds: &[Option<Box<str>>],
         tags: &TagInterner,
-    ) -> Result<(RowCounts, RowCounts), Error> {
+        rel: (&Interner, &Interner),
+    ) -> Result<(RowCounts, Vec<(String, u64)>), Error> {
+        let (rel_terms, rel_labels) = rel;
         let t = &mut self.ticker;
         t.check(Phase::Writing)?;
         let tx = self.conn.unchecked_transaction()?;
         let (mut n_entries, mut n_senses, mut n_examples) = (0u64, 0u64, 0u64);
-        let (mut n_gloss, mut n_wikt, mut n_rel_wikt, mut n_rel_oewn) = (0u64, 0u64, 0u64, 0u64);
+        let (mut n_gloss, mut n_wikt) = (0u64, 0u64);
+        let mut n_rel = [[0u64; RelKind::ALL.len()]; REL_SOURCES.len()];
+        let mut n_offensive = 0u64;
+        let label_ids = write_rel_labels(&tx, entries, order, rel_labels)?;
         {
             let mut ins_entry = tx.prepare(
                 "INSERT INTO entries(id, lang, word, word_fold, pos, etym_no, ipa, n_senses)
@@ -144,9 +160,24 @@ impl<'a> Writer<'a> {
                  VALUES (?1, ?2, ?3, 'es', ?4, ?5, ?6, 'wikt-translations')",
             )?;
             let mut ins_rel = tx.prepare(
-                "INSERT INTO relations(entry_id, sense_id, kind, sense_label, term, source)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO relations(entry_id, ord, sense_id, kind, label_id, term, source,
+                   flags)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?;
+            // `relations.flags` of each term id, computed on first use (0: not yet).
+            let mut term_flags: Vec<u8> = vec![0; rel_terms.len()];
+            let mut flags_of = |t: u32| -> i64 {
+                let f = &mut term_flags[t as usize];
+                if *f == 0 {
+                    let off = crate::offensive::is_offensive(&fold(rel_terms.get(t)));
+                    *f = if off { 2 } else { 1 };
+                }
+                if *f == 2 {
+                    dict_core::REL_FLAG_OFFENSIVE
+                } else {
+                    0
+                }
+            };
             let mut sense_id = 0i64;
             for (i, (e, word_fold)) in Finalized::sorted(entries, order, folds).enumerate() {
                 let entry_id = i as i64 + 1;
@@ -204,38 +235,50 @@ impl<'a> Writer<'a> {
                     n_wikt += 1;
                     t.tick()?;
                 }
-                for r in &en.relations {
+                for (ord, r) in en.relations.iter().enumerate() {
+                    let label_id = (r.label != 0).then(|| label_ids[r.label as usize]);
                     ins_rel.execute(params![
                         entry_id,
-                        sid(r.sense),
+                        ord as i64,
+                        sid(r.sense()),
                         r.kind.as_str(),
-                        r.label.as_deref(),
-                        &*r.term,
-                        r.source.as_str()
+                        label_id,
+                        rel_terms.get(r.term),
+                        r.source.as_str(),
+                        flags_of(r.term)
                     ])?;
-                    match r.source {
-                        RelSource::Wikt => n_rel_wikt += 1,
-                        RelSource::Oewn => n_rel_oewn += 1,
+                    if flags_of(r.term) != 0 {
+                        n_offensive += 1;
                     }
+                    let s = REL_SOURCES.iter().position(|&s| s == r.source);
+                    let k = RelKind::ALL.iter().position(|&k| k == r.kind);
+                    n_rel[s.expect("known source")][k.expect("known kind")] += 1;
                     t.tick()?;
                 }
             }
         }
         tx.commit()?;
+        let mut by_source = vec![
+            ("translations.gloss".to_owned(), n_gloss),
+            ("translations.wikt-translations".to_owned(), n_wikt),
+        ];
+        for (s, counts) in REL_SOURCES.iter().zip(&n_rel) {
+            by_source.push((format!("relations.{}", s.as_str()), counts.iter().sum()));
+            for (k, n) in RelKind::ALL.iter().zip(counts) {
+                by_source.push((format!("relations.{}.{}", s.as_str(), k.as_str()), *n));
+            }
+        }
+        by_source.push(("relations.offensive".to_owned(), n_offensive));
+        let n_relations = n_rel.iter().flatten().sum();
         Ok((
             vec![
                 ("entries", n_entries),
                 ("senses", n_senses),
                 ("examples", n_examples),
                 ("translations", n_gloss + n_wikt),
-                ("relations", n_rel_wikt + n_rel_oewn),
+                ("relations", n_relations),
             ],
-            vec![
-                ("translations.gloss", n_gloss),
-                ("translations.wikt-translations", n_wikt),
-                ("relations.oewn", n_rel_oewn),
-                ("relations.wikt", n_rel_wikt),
-            ],
+            by_source,
         ))
     }
 
@@ -324,6 +367,39 @@ impl<'a> Writer<'a> {
         self.conn.close().map_err(|(_, e)| Error::Sqlite(e))?;
         Ok(())
     }
+}
+
+/// Writes the `rel_labels` rows the relations of the entries in `order` use, with ids 1.. in
+/// sorted label order. Returns the map from `labels` interner id to `rel_labels.id` (0 where
+/// unused).
+fn write_rel_labels(
+    tx: &rusqlite::Transaction<'_>,
+    entries: &[EntryData],
+    order: &[u32],
+    labels: &Interner,
+) -> Result<Vec<i64>, Error> {
+    let mut used = vec![false; labels.len()];
+    for &i in order {
+        if let Some(en) = &entries[i as usize].en {
+            for r in &en.relations {
+                used[r.label as usize] = true;
+            }
+        }
+    }
+    used[0] = false;
+    let mut ids: Vec<u32> = (0..labels.len() as u32)
+        .filter(|&l| used[l as usize])
+        .collect();
+    drop(used);
+    ids.sort_unstable_by(|&a, &b| labels.get(a).cmp(labels.get(b)));
+    let mut map = vec![0i64; labels.len()];
+    let mut ins = tx.prepare("INSERT INTO rel_labels(id, label) VALUES (?1, ?2)")?;
+    for (n, &l) in ids.iter().enumerate() {
+        let id = n as i64 + 1;
+        ins.execute(params![id, labels.get(l)])?;
+        map[l as usize] = id;
+    }
+    Ok(map)
 }
 
 #[cfg(test)]

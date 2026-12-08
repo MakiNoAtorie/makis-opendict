@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -40,24 +40,62 @@ fn ok(body: &Arc<Vec<u8>>) -> Reply {
     }
 }
 
+/// A Moby thesaurus whose headwords are in the fixture kaikki corpus (`dog`, `happy`), so the
+/// import attaches its terms and writes `relations` rows with `source = 'moby'`; `zyzzyva` has
+/// no entry and is skipped. (Not `fixtures::moby::moby_corpus`: that one goes with the
+/// relations corpus, not with the dumps served here.)
+fn moby() -> &'static Arc<Vec<u8>> {
+    static MOBY: OnceLock<Arc<Vec<u8>>> = OnceLock::new();
+    MOBY.get_or_init(|| {
+        let text = [
+            fixtures::moby::line("dog", &["canine", "hound", "pooch"]),
+            fixtures::moby::line("happy", &["glad", "cheerful", "joyful"]),
+            fixtures::moby::line("zyzzyva", &["nothing"]),
+        ]
+        .concat();
+        Arc::new(text.into_bytes())
+    })
+}
+
+/// Every request path the test servers received, by server base URL.
+fn requests(base: &str) -> Vec<String> {
+    let log = REQUESTS.lock().unwrap();
+    log.iter()
+        .filter(|(b, _)| b == base)
+        .map(|(_, p)| p.clone())
+        .collect()
+}
+
+static REQUESTS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
 /// Serves `routes` on 127.0.0.1 (one thread per connection) and returns the base URL.
-fn serve(routes: Vec<(&'static str, Reply)>) -> String {
+/// `/moby` serves the fixture thesaurus unless `routes` has its own `/moby`.
+fn serve(mut routes: Vec<(&'static str, Reply)>) -> String {
+    if !routes.iter().any(|(p, _)| *p == "/moby") {
+        routes.push(("/moby", ok(moby())));
+    }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let routes = Arc::new(routes);
+    let log_base = base.clone();
     thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
             let routes = Arc::clone(&routes);
+            let log_base = log_base.clone();
             thread::spawn(move || {
-                let _ = handle(stream, &routes);
+                let _ = handle(stream, &routes, &log_base);
             });
         }
     });
     base
 }
 
-fn handle(mut stream: TcpStream, routes: &[(&'static str, Reply)]) -> std::io::Result<()> {
+fn handle(
+    mut stream: TcpStream,
+    routes: &[(&'static str, Reply)],
+    base: &str,
+) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
     reader.read_line(&mut request_line)?;
@@ -68,6 +106,10 @@ fn handle(mut stream: TcpStream, routes: &[(&'static str, Reply)]) -> std::io::R
         }
     }
     let path = request_line.split_whitespace().nth(1).unwrap_or("/");
+    REQUESTS
+        .lock()
+        .unwrap()
+        .push((base.to_owned(), path.to_owned()));
     let reply = routes
         .iter()
         .find(|(p, _)| *p == path)
@@ -140,13 +182,14 @@ fn dumps() -> &'static Dumps {
     })
 }
 
-/// The embedded sources, pointed at `base/kaikki` and `base/oewn`.
+/// The embedded sources, pointed at `base/kaikki`, `base/oewn` and `base/moby`.
 fn sources(base: &str) -> Sources {
     let mut s = Sources::embedded();
     for src in &mut s.sources {
         src.url = match src.id.as_str() {
             "kaikki-raw" => format!("{base}/kaikki"),
             "oewn" => format!("{base}/oewn"),
+            "moby" => format!("{base}/moby"),
             other => panic!("unexpected source {other}"),
         };
     }
@@ -218,6 +261,47 @@ fn end_to_end_builds_a_db_with_provenance() {
     );
     assert!(meta.get("source.kaikki-raw.lines_kept").is_some());
 
+    // Moby reached the DB: its provenance and relation rows (its headwords `dog` and `happy`
+    // are in the kaikki corpus), and not a row for `zyzzyva`, which has no entry.
+    assert_eq!(meta.get("source.moby.manifest"), Some("present"));
+    assert_eq!(meta.get("source.moby.license"), Some("Public domain"));
+    assert_eq!(
+        meta.get("source.moby.fetched_url"),
+        Some(format!("{base}/moby").as_str())
+    );
+    assert_eq!(
+        meta.get("source.moby.upstream_bytes"),
+        Some(moby().len().to_string().as_str())
+    );
+    let moby_terms = |term: &str| -> i64 {
+        dict.connection()
+            .query_row(
+                "SELECT count(*) FROM relations WHERE source = 'moby' AND term = ?1",
+                [term],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let moby_rows: i64 = dict
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM relations WHERE source = 'moby'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(moby_rows > 0, "no relations row with source = 'moby'");
+    // `canine` is in the OEWN synset of `dog`, so Moby's `dog,canine` pair becomes a row (terms
+    // that no sense of the entry supports score 0 and are not stored).
+    assert!(moby_terms("canine") > 0, "dog -> canine from Moby");
+    assert_eq!(
+        outcome.import_stats.counters.get("moby.headwords"),
+        Some(&3),
+        "{:?}",
+        outcome.import_stats.counters
+    );
+    assert_eq!(moby_terms("nothing"), 0);
+
     // Progress: download, import, cleanup, in that order; the fraction never goes back.
     let rank = |p: &Progress| match p.stage {
         Stage::Download { .. } => 0,
@@ -230,12 +314,33 @@ fn end_to_end_builds_a_db_with_provenance() {
     let last = seen.last().unwrap();
     assert_eq!(last.stage, Stage::Cleanup);
     assert_eq!(last.fraction, 1.0);
-    let Some(Stage::Download {
-        index,
-        count,
-        bytes_total,
-        ..
-    }) = seen
+    // The small unfiltered sources come first, the big filtered dump last; `index` counts in
+    // that download order.
+    let mut downloads: Vec<(String, usize, usize)> = Vec::new();
+    for p in &seen {
+        if let Stage::Download {
+            source_id,
+            index,
+            count,
+            ..
+        } = &p.stage
+        {
+            let entry = (source_id.clone(), *index, *count);
+            if downloads.last() != Some(&entry) {
+                downloads.push(entry);
+            }
+        }
+    }
+    assert_eq!(
+        downloads,
+        [
+            ("oewn".to_owned(), 0, 3),
+            ("moby".to_owned(), 1, 3),
+            ("kaikki-raw".to_owned(), 2, 3),
+        ]
+    );
+    // The kaikki total is the (filtered) bytes of the last source.
+    let Some(Stage::Download { bytes_total, .. }) = seen
         .iter()
         .rev()
         .map(|p| p.stage.clone())
@@ -243,8 +348,7 @@ fn end_to_end_builds_a_db_with_provenance() {
     else {
         panic!("no download progress");
     };
-    assert_eq!((index, count), (1, 2));
-    assert_eq!(bytes_total, Some(oewn.len() as u64));
+    assert!(bytes_total.is_some_and(|t| t > 0));
 
     drop(dict);
     fs::remove_dir_all(&dir).unwrap();
@@ -324,9 +428,9 @@ type CancelPoint = (&'static str, fn(&Progress) -> bool);
 type Matcher = Box<dyn Fn(&Progress) -> bool>;
 
 /// A cancel at every stage of the pipeline leaves nothing behind, and the live DB next to
-/// the staging file is untouched: at the start and the end of the filtered kaikki download
-/// (the end is after the whole filter ran), during the OEWN download, and at each import
-/// phase (WordNet, reading, resolving, writing, indexes, full-text index, ANALYZE, VACUUM,
+/// the staging file is untouched: during the OEWN download, at the start and the end of the
+/// Moby download, at the start and the end of the filtered kaikki download (the end is after
+/// the whole filter ran), and at each import phase (WordNet, reading, resolving, writing, indexes, full-text index, ANALYZE, VACUUM,
 /// the final rename).
 #[test]
 fn cancel_at_every_stage_is_clean() {
@@ -336,22 +440,25 @@ fn cancel_at_every_stage_is_clean() {
     let import =
         |phase: Phase| move |p: &Progress| matches!(&p.stage, Stage::Import(i) if i.phase == phase);
     let points: Vec<CancelPoint> = vec![
+        (
+            "oewn download",
+            |p| matches!(&p.stage, Stage::Download { source_id, .. } if source_id == "oewn"),
+        ),
+        ("moby download start", |p| {
+            matches!(&p.stage, Stage::Download { source_id, bytes_done: 0, .. }
+                if source_id == "moby")
+        }),
+        ("moby download end", |p| {
+            matches!(&p.stage, Stage::Download { source_id, bytes_done, bytes_total: Some(t), .. }
+                if source_id == "moby" && *bytes_done == *t && *t > 0)
+        }),
         ("kaikki download start", |p| {
-            matches!(
-                &p.stage,
-                Stage::Download {
-                    index: 0,
-                    bytes_done: 0,
-                    ..
-                }
-            )
+            matches!(&p.stage, Stage::Download { source_id, bytes_done: 0, .. }
+                if source_id == "kaikki-raw")
         }),
         ("kaikki download end (filter done)", |p| {
-            matches!(&p.stage, Stage::Download { index: 0, bytes_done, bytes_total: Some(t), .. }
-                if *bytes_done == *t && *t > 0)
-        }),
-        ("oewn download", |p| {
-            matches!(&p.stage, Stage::Download { index: 1, .. })
+            matches!(&p.stage, Stage::Download { source_id, bytes_done, bytes_total: Some(t), .. }
+                if source_id == "kaikki-raw" && *bytes_done == *t && *t > 0)
         }),
     ];
     let phases = [
@@ -411,9 +518,11 @@ fn leftovers_of_a_killed_run_are_replaced() {
         importer::tmp_path(&opts.staging),
         opts.work_dir.join("kaikki-es-en.jsonl.gz.part"),
         opts.work_dir.join("english-wordnet-2025.xml.gz.part"),
-        // A complete download of an older run, and garbage under the final OEWN name.
+        opts.work_dir.join("moby-thesaurus.txt.part"),
+        // A complete download of an older run, and garbage under the final OEWN and Moby names.
         opts.work_dir.join("kaikki-es-en.jsonl.gz"),
         opts.work_dir.join("english-wordnet-2025.xml.gz"),
+        opts.work_dir.join("moby-thesaurus.txt"),
         opts.work_dir.join("manifest.toml"),
         opts.work_dir.join("manifest.toml.tmp"),
     ];
@@ -428,7 +537,7 @@ fn leftovers_of_a_killed_run_are_replaced() {
             if !checked {
                 checked = true;
                 // (The `.part`s are this run's own by now.)
-                for f in stale[..2].iter().chain(&stale[4..]) {
+                for f in stale[..2].iter().chain(&stale[5..]) {
                     assert!(!f.exists(), "{} still there", f.display());
                 }
             }
@@ -514,24 +623,61 @@ fn gzip_without_trailer_is_an_error() {
 
 #[test]
 fn http_errors_are_reported_and_clean() {
-    let (kaikki, _) = dumps();
-    for status in [404, 500] {
-        // The first source succeeds; the second fails, so its download must be cleaned up too.
-        let base = serve(vec![
-            ("/kaikki", ok(kaikki)),
-            ("/oewn", Reply::Status(status)),
-        ]);
-        let dir = scratch(&format!("http-{status}"));
+    let (kaikki, oewn) = dumps();
+    // Whichever source fails (the others succeed, so their downloads must be cleaned up too).
+    for failing in ["oewn", "moby", "kaikki"] {
+        for status in [404, 500] {
+            let mut routes = vec![("/kaikki", ok(kaikki)), ("/oewn", ok(oewn))];
+            routes.retain(|(p, _)| p.trim_start_matches('/') != failing);
+            routes.push((
+                match failing {
+                    "oewn" => "/oewn",
+                    "moby" => "/moby",
+                    _ => "/kaikki",
+                },
+                Reply::Status(status),
+            ));
+            let base = serve(routes);
+            let dir = scratch(&format!("http-{failing}-{status}"));
+            let opts = options(&dir, &base);
+            let (res, _) = run(&opts);
+            match res {
+                Err(Error::Http { url, status: got }) => {
+                    assert_eq!(got, status);
+                    assert_eq!(url, format!("{base}/{failing}"));
+                }
+                other => panic!("{failing} {status}: {other:?}"),
+            }
+            assert_clean(&opts);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
+
+/// The small sources are downloaded first: when one of them fails, the big kaikki dump has not
+/// even been requested (it would be an hour of download in the real world).
+#[test]
+fn a_failing_small_source_fails_before_the_big_download_starts() {
+    let (kaikki, oewn) = dumps();
+    for failing in ["/oewn", "/moby"] {
+        let mut routes = vec![("/kaikki", ok(kaikki)), ("/oewn", ok(oewn))];
+        routes.retain(|(p, _)| *p != failing);
+        routes.push((failing, Reply::Status(404)));
+        let base = serve(routes);
+        let dir = scratch("small-first");
         let opts = options(&dir, &base);
         let (res, _) = run(&opts);
-        match res {
-            Err(Error::Http { url, status: got }) => {
-                assert_eq!(got, status);
-                assert_eq!(url, format!("{base}/oewn"));
-            }
-            other => panic!("{status}: {other:?}"),
-        }
+        assert!(
+            matches!(res, Err(Error::Http { status: 404, .. })),
+            "{res:?}"
+        );
         assert_clean(&opts);
+        let asked = requests(&base);
+        assert!(
+            !asked.iter().any(|p| p == "/kaikki"),
+            "{failing}: kaikki was requested ({asked:?})"
+        );
+        assert_eq!(asked.first().map(String::as_str), Some("/oewn"));
         fs::remove_dir_all(&dir).unwrap();
     }
 }
@@ -768,4 +914,131 @@ fn swap_in_error_keeps_staging() {
     assert!(swap_in(&dir.join("nope"), &live).is_err());
     assert_eq!(fs::read(&live).unwrap(), b"old");
     fs::remove_dir_all(&dir).unwrap();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Moby failures
+// ---------------------------------------------------------------------------------------------
+
+/// Updates with `moby` as the Moby download reply, next to a live `dict.db`; returns the error,
+/// after checking that nothing of the run is left and the live DB is unchanged.
+fn failed_moby(tag: &str, moby_reply: Reply) -> Error {
+    let (kaikki, oewn) = dumps();
+    let base = serve(vec![
+        ("/kaikki", ok(kaikki)),
+        ("/oewn", ok(oewn)),
+        ("/moby", moby_reply),
+    ]);
+    let dir = scratch(tag);
+    let live = dir.join("dict.db");
+    fs::write(&live, b"old db").unwrap();
+    let opts = options(&dir, &base);
+    let (res, _) = run(&opts);
+    let err = res.expect_err("the update should fail");
+    assert_clean(&opts);
+    assert_eq!(fs::read(&live).unwrap(), b"old db", "{tag}");
+    fs::remove_dir_all(&dir).unwrap();
+    err
+}
+
+fn moby_body(body: Vec<u8>, content_length: Option<u64>) -> Reply {
+    Reply::Body {
+        body: Arc::new(body),
+        content_length,
+        stall: None,
+    }
+}
+
+#[test]
+fn cancel_during_the_moby_download_is_clean() {
+    let (kaikki, oewn) = dumps();
+    let base = serve(vec![("/kaikki", ok(kaikki)), ("/oewn", ok(oewn))]);
+    let dir = scratch("cancel-moby");
+    let live = dir.join("dict.db");
+    fs::write(&live, b"old db").unwrap();
+    let opts = options(&dir, &base);
+    let cancel = AtomicBool::new(false);
+    let mut hit = false;
+    let res = build_update(
+        &opts,
+        &mut |p| {
+            if matches!(&p.stage, Stage::Download { source_id, .. } if source_id == "moby") {
+                hit = true;
+                cancel.store(true, Ordering::Relaxed);
+            }
+        },
+        &cancel,
+    );
+    assert!(hit, "never reached the moby download");
+    assert!(matches!(res, Err(Error::Cancelled)), "{res:?}");
+    assert_clean(&opts);
+    assert_eq!(fs::read(&live).unwrap(), b"old db");
+    // The kaikki dump comes after Moby and was never requested.
+    assert!(!requests(&base).iter().any(|p| p == "/kaikki"));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn moby_http_404_is_reported() {
+    let err = failed_moby("moby-404", Reply::Status(404));
+    assert!(
+        matches!(&err, Error::Http { url, status: 404 } if url.ends_with("/moby")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn moby_connection_closed_early_is_truncated() {
+    // Content-Length announces more bytes than the server sends.
+    let body = moby().to_vec();
+    let announced = body.len() as u64 + 100;
+    let err = failed_moby("moby-short", moby_body(body, Some(announced)));
+    assert!(matches!(err, Error::Truncated { .. }), "{err:?}");
+}
+
+#[test]
+fn moby_cut_mid_line_is_refused() {
+    // No Content-Length, so the download ends "cleanly" at the connection close; the importer
+    // sees that the last line has no newline.
+    let mut body = moby().to_vec();
+    body.truncate(body.len() - 3);
+    assert!(!body.ends_with(b"\n"));
+    let err = failed_moby("moby-cut", moby_body(body, None));
+    assert!(
+        matches!(err, Error::Import(importer::Error::Moby { .. })),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn moby_empty_body_is_refused() {
+    let err = failed_moby("moby-empty", moby_body(Vec::new(), Some(0)));
+    assert!(
+        matches!(
+            err,
+            Error::Import(importer::Error::Moby { .. }) | Error::Incomplete(_)
+        ),
+        "{err:?}"
+    );
+}
+
+/// The importer refuses a present Moby file that yields no headword or no pair
+/// (`Error::Moby`). An HTML error page served with 200 is a complete download, so only the
+/// importer can refuse it.
+#[test]
+fn moby_garbage_or_blank_body_is_refused() {
+    for (tag, body) in [
+        ("moby-html", b"<html>Not found</html>\n".to_vec()),
+        ("moby-blank", b"\r\n\r\n".to_vec()),
+    ] {
+        let len = body.len() as u64;
+        let err = failed_moby(tag, moby_body(body, Some(len)));
+        assert!(
+            matches!(
+                err,
+                Error::Import(importer::Error::Moby { .. }) | Error::Incomplete(_)
+            ),
+            "{tag}: {err:?}"
+        );
+    }
 }

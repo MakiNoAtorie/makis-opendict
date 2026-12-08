@@ -2,12 +2,14 @@
 //! finalization into deterministic, sorted rows.
 //!
 //! Memory strategy: everything is kept in memory in compact form; no SQLite staging tables.
-//! On the real dump that is ~383k entries (with senses, examples, translations, relations),
-//! ~1.9M `forms` rows and ~1.45M lemma links. Entry strings are `Box<str>`; the text of `forms`
-//! rows and links sits in a chunked [`StrArena`] (8-byte refs, no per-string allocation, no
-//! realloc spikes); tag sets and link pos are interned to `u32`; sense labels (OEWN
-//! definitions shared by every member of a synset) are `Arc<str>`; English-only data sits
-//! behind one `Option<Box<EnData>>` per entry; the dedupe index keeps hashes, not key copies.
+//! On the real dump that is ~460k entries (with senses, examples, translations, ~5.5M
+//! relations), ~1.9M `forms` rows and ~1.45M lemma links. Entry strings are `Box<str>`; the
+//! text of `forms` rows and links sits in a chunked [`StrArena`] (8-byte refs, no per-string
+//! allocation, no realloc spikes); tag sets and link pos are interned to `u32`; translation
+//! labels are `Arc<str>`; relation rows are 16-byte [`RelData`] whose terms and labels (OEWN
+//! definitions shared by every member of a synset) are ids into arena-backed [`Interner`]s;
+//! English-only data sits behind one `Option<Box<EnData>>` per entry; the dedupe index keeps
+//! hashes, not key copies.
 //! Finalization works in place: entries are not moved (an id-order permutation is used), and
 //! link rows go to a second vector that is merged with `forms` while writing.
 
@@ -89,37 +91,96 @@ impl SenseData {
     }
 }
 
-/// `relations.kind`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) enum RelKind {
-    Syn,
-    Ant,
+/// `relations.kind` (DB strings: [`RelKind::as_str`]).
+pub(crate) use dict_core::RelationKind as RelKind;
+/// `relations.source` (DB strings: [`RelSource::as_str`]).
+pub(crate) use dict_core::RelationSource as RelSource;
+
+/// Interns strings shared by many relation rows (terms, sense labels) as `u32` ids. Id 0 is
+/// the empty string (for labels: no label). Compact (there are ~0.5M terms): the text sits in a
+/// [`StrArena`], and the index maps string hashes to ids (chained like [`Store::index`]), so a
+/// string costs its bytes plus ~30 bytes, with no allocation of its own.
+#[derive(Debug)]
+pub(crate) struct Interner {
+    strs: StrArena,
+    refs: Vec<StrRef>,
+    /// String hash -> the latest id with that hash; `next[id]`: the previous id with the same
+    /// hash.
+    index: HashMap<u64, u32>,
+    next: Vec<u32>,
 }
 
-impl RelKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Syn => "syn",
-            Self::Ant => "ant",
-        }
+impl Default for Interner {
+    fn default() -> Self {
+        let mut i = Self {
+            strs: StrArena::default(),
+            refs: Vec::new(),
+            index: HashMap::new(),
+            next: Vec::new(),
+        };
+        i.intern("");
+        i
     }
 }
 
-/// `relations.source`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) enum RelSource {
-    Wikt,
-    Oewn,
+/// Hash of an interned string, with fixed keys.
+fn str_hash(s: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
 }
 
-impl RelSource {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Wikt => "wikt",
-            Self::Oewn => "oewn",
+impl Interner {
+    pub fn intern(&mut self, s: &str) -> u32 {
+        let h = str_hash(s);
+        let head = self.index.get(&h).copied().unwrap_or(NO_ENTRY);
+        if let Some(id) = self.find(head, s) {
+            return id;
         }
+        let id = u32::try_from(self.refs.len())
+            .ok()
+            .filter(|&id| id != NO_ENTRY)
+            .expect("fewer than 4G distinct strings");
+        self.refs.push(self.strs.push(s));
+        self.next.push(head);
+        self.index.insert(h, id);
+        id
+    }
+
+    fn find(&self, mut id: u32, s: &str) -> Option<u32> {
+        while id != NO_ENTRY {
+            if self.get(id) == s {
+                return Some(id);
+            }
+            id = self.next[id as usize];
+        }
+        None
+    }
+
+    pub fn get(&self, id: u32) -> &str {
+        self.strs.get(self.refs[id as usize])
+    }
+
+    /// The id of `s`, if interned.
+    #[cfg(test)]
+    pub fn id(&self, s: &str) -> Option<u32> {
+        let head = self.index.get(&str_hash(s)).copied()?;
+        self.find(head, s)
+    }
+
+    /// `None` for id 0 (the empty string).
+    pub fn get_opt(&self, id: u32) -> Option<&str> {
+        (id != 0).then(|| self.get(id))
+    }
+
+    pub fn len(&self) -> usize {
+        self.refs.len()
     }
 }
+
+/// [`RelData::slot`] of an unattached Moby row.
+pub(crate) const UNATTACHED: u16 = u16::MAX;
 
 /// A `translations` row of an English entry (`source='wikt-translations'`, `target_lang='es'`).
 #[derive(Debug)]
@@ -133,14 +194,55 @@ pub(crate) struct TransData {
     pub tags: u32,
 }
 
-/// A `relations` row of an English entry.
-#[derive(Debug)]
+/// A `relations` row of an English entry (16 bytes: there are millions).
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct RelData {
-    pub sense: Option<u32>,
-    pub label: Option<Arc<str>>,
+    /// The sense ordinal + 1; see [`RelData::sense`].
+    sense: Option<std::num::NonZeroU32>,
+    /// [`Store::rel_labels`] id; 0 = no label.
+    pub label: u32,
+    /// [`Store::rel_terms`] id.
+    pub term: u32,
+    /// OEWN rows and attached Moby rows: the ordinal of their synset among the senses of the
+    /// entry's OEWN lemma group (the meaning-group order). Unattached Moby rows:
+    /// [`UNATTACHED`]. Wiktionary rows: 0.
+    pub slot: u16,
     pub kind: RelKind,
     pub source: RelSource,
-    pub term: Box<str>,
+}
+
+impl RelData {
+    pub fn new(
+        sense: Option<u32>,
+        label: u32,
+        term: u32,
+        slot: u16,
+        kind: RelKind,
+        source: RelSource,
+    ) -> Self {
+        let mut r = Self {
+            sense: None,
+            label,
+            term,
+            slot,
+            kind,
+            source,
+        };
+        r.set_sense(sense);
+        r
+    }
+
+    /// Sense ordinal within the entry; `None` until matched, or unmatched.
+    pub fn sense(&self) -> Option<u32> {
+        self.sense.map(|s| s.get() - 1)
+    }
+
+    pub fn set_sense(&mut self, sense: Option<u32>) {
+        self.sense = sense.map(|s| {
+            std::num::NonZeroU32::new(s.checked_add(1).expect("sense ordinal below u32::MAX"))
+                .expect("s + 1 > 0")
+        });
+    }
 }
 
 /// English-only data of an entry.
@@ -280,6 +382,33 @@ mod arena_tests {
         assert_eq!(a.get(h), huge);
         assert_eq!(a.get(after), "después");
     }
+
+    #[test]
+    fn interner_round_trips() {
+        let mut i = Interner::default();
+        assert_eq!(i.get(0), "");
+        assert_eq!(i.get_opt(0), None);
+        let words: Vec<String> = (0..50_000).map(|n| format!("wörd {n}")).collect();
+        let ids: Vec<u32> = words.iter().map(|w| i.intern(w)).collect();
+        assert_eq!(ids[0], 1);
+        for (w, &id) in words.iter().zip(&ids) {
+            assert_eq!(i.get(id), w);
+            assert_eq!(i.intern(w), id);
+            assert_eq!(i.id(w), Some(id));
+        }
+        assert_eq!(i.id("missing"), None);
+        assert_eq!(i.intern(""), 0);
+        assert_eq!(i.len(), 50_001);
+    }
+
+    #[test]
+    fn relation_rows_stay_small() {
+        assert_eq!(std::mem::size_of::<RelData>(), 16);
+        let r = RelData::new(Some(0), 0, 0, 0, RelKind::Synonym, RelSource::Wiktionary);
+        assert_eq!(r.sense(), Some(0));
+        let r = RelData::new(None, 0, 0, 0, RelKind::Synonym, RelSource::Wiktionary);
+        assert_eq!(r.sense(), None);
+    }
 }
 
 /// Free-form counters (`stats.<name>` in meta) shared by all handlers.
@@ -322,6 +451,10 @@ pub(crate) struct Store {
     pub tags: TagInterner,
     /// Interned `pos` of the links.
     link_pos: TagInterner,
+    /// Terms of relation rows ([`RelData::term`]).
+    pub rel_terms: Interner,
+    /// Sense labels of relation rows ([`RelData::label`]).
+    pub rel_labels: Interner,
 }
 
 impl Store {
@@ -376,6 +509,11 @@ impl Store {
         &mut self.entries
     }
 
+    /// The entries with the relation interners (terms, labels), borrowed apart.
+    pub fn rel_parts(&mut self) -> (&mut [EntryData], &mut Interner, &mut Interner) {
+        (&mut self.entries, &mut self.rel_terms, &mut self.rel_labels)
+    }
+
     pub fn add_form(&mut self, entry: u32, form: &str, tags: u32) {
         let form = self.strs.push(form);
         self.forms.push(FormRow { form, entry, tags });
@@ -410,6 +548,8 @@ impl Store {
             strs,
             tags,
             link_pos,
+            rel_terms,
+            rel_labels,
         } = self;
         drop((index, index_next));
 
@@ -450,6 +590,8 @@ impl Store {
             order,
             folds,
             tags,
+            rel_terms,
+            rel_labels,
             forms: PendingForms {
                 forms,
                 links,
@@ -655,6 +797,8 @@ pub(crate) struct Finalized {
     /// `word_fold` of each entry, by staging index, when it differs from `word`.
     pub folds: Vec<Option<Box<str>>>,
     pub tags: TagInterner,
+    pub rel_terms: Interner,
+    pub rel_labels: Interner,
     pub forms: PendingForms,
 }
 

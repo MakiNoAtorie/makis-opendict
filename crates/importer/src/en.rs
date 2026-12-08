@@ -5,12 +5,14 @@
 //! Real senses vs form-only senses follow the Spanish rules ([`crate::es`]). A line with real
 //! senses is kept (per line, before merging) iff at least one of these holds:
 //! - it has a Spanish translation item with a non-empty `word` (entry level, or on a real sense);
-//! - it has a usable synonym/antonym item (entry level, or on a real sense);
+//! - it has a usable relation item (`synonyms`, `antonyms`, `hyponyms`, `hypernyms`,
+//!   `coordinate_terms`, `related`; entry level, or on a real sense);
 //! - OEWN has the same lemma *and* mapped part of speech;
 //! - it is a proper noun (kaikki pos `name`) and OEWN has the lemma as a noun (`n`): kaikki has
 //!   no `noun` pos for proper nouns, so `Paris` [name] stands for OEWN's `Paris` [n]. This holds
 //!   only while no kaikki `noun` entry of the same word is kept: a `name` entry kept for this
-//!   reason alone is dropped again in [`finish`] if one is (`en.dropped.name_noun_kept`).
+//!   reason alone is dropped again in [`finish`] if one is (`en.dropped.name_noun_kept`);
+//! - its word is a Moby Thesaurus headword (folded comparison, `en.kept.moby`).
 //!
 //! Otherwise it is dropped and counted (`en.not_kept.oewn_other_pos` when OEWN has the lemma
 //! with another pos, else `en.not_kept.no_data`). Its `form_of`/`alt_of` links are still added;
@@ -25,23 +27,27 @@
 //! a label get `sense_id NULL`. The label is always stored.
 //!
 //! # Relations
-//! - Wiktionary (`source='wikt'`): sense-level `synonyms`/`antonyms` attach to their sense;
-//!   entry-level ones with a `sense` label are matched like translation labels (a label that is
-//!   also a translation label reuses its match); without a label they get `sense_id NULL`.
-//!   Items are skipped (and counted under `en.relations.skipped.<reason>`) when the word is empty
-//!   (`no_word`), is not a term (`not_a_term`: it contains `:`, a bracket, `<`/`>` or braces;
-//!   these are `Thesaurus:` links, `mul:` codes, notes like "NB: ...", or wiki markup), or is the
-//!   headword itself (`self`).
-//! - OEWN (`source='oewn'`, `sense_id NULL`): for each synset of the entry's (lemma, pos), the
-//!   other members (`syn`), and the antonym targets of that sense (`ant`); `sense_label` is the
-//!   synset definition, which groups them. They attach to the kept entry of that (word, pos)
-//!   with the lowest etymology number; for an OEWN noun with no kept `noun` entry, to the kept
-//!   `name` entry of the word (`en.oewn.attached_name`); else to a new OEWN-only entry.
+//! - Wiktionary (`source='wikt'`): `synonyms`→`syn`, `antonyms`→`ant`, `hyponyms`→`narrower`,
+//!   `hypernyms`→`broader`, `coordinate_terms`→`sibling`, `related`→`related` (`derived` is not
+//!   imported). Sense-level items attach to their sense; entry-level ones with a `sense` label
+//!   are matched like translation labels (a label that is also a translation label reuses its
+//!   match); without a label they get `sense_id NULL`. Items are skipped (and counted under
+//!   `en.relations.skipped.<reason>`) when the word is empty (`no_word`), is not a term
+//!   (`not_a_term`, and by rule `not_a_term.<rule>`: see [`crate::terms::not_a_term`]), or is
+//!   the headword itself (`self`). A label starting with "antonym(s) of" is the gloss of the
+//!   opposite sense: it is treated as no label (`en.relations.antonym_label_dropped`).
+//! - OEWN (`source='oewn'`, `sense_id NULL`): one meaning group per synset of the entry's
+//!   (lemma, pos), labelled with the synset definition (see [`crate::relations::add_oewn`]).
+//!   They attach to the kept entry of that (word, pos) with the lowest etymology number; for an
+//!   OEWN noun with no kept `noun` entry, to the kept `name` entry of the word
+//!   (`en.oewn.attached_name`); else to a new OEWN-only entry.
+//! - Moby (`source='moby'`): see [`crate::relations::attach_moby`].
 //!
 //! # Merging
 //! Duplicate lines merge by `(lang, word, pos, etym_no)` (senses appended). Translations are
-//! deduplicated per entry on `(fold(term), sense)`, relations per entry on `(kind, source,
-//! fold(term), sense)`, where `sense` is the sense if matched, else the label.
+//! deduplicated per entry on `(fold(term), sense)`, where `sense` is the sense if matched, else
+//! the label. Relations are ordered and deduplicated per entry by
+//! [`crate::relations::order_and_dedupe`] (SPEC "Synonyms view").
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -49,11 +55,14 @@ use std::sync::Arc;
 use dict_core::fold;
 
 use crate::es::{add_forms, add_links, join_tags, pick_ipa, real_sense};
-use crate::kaikki::{RawEntry, RawRelated, RawTranslation};
+use crate::kaikki::{RawEntry, RawRelated, RawSense, RawTranslation};
 use crate::matcher::{self, Label, MatchKind, SenseText};
+use crate::moby::Moby;
 use crate::oewn::Oewn;
+use crate::relations;
 use crate::store::{
-    Counters, EnData, RelData, RelKind, RelSource, SenseData, Store, TransData, bump, bump_by,
+    Counters, EnData, Interner, RelData, RelKind, RelSource, SenseData, Store, TransData, bump,
+    bump_by,
 };
 
 pub(crate) const LANG: &str = "en";
@@ -64,18 +73,33 @@ const NAME_POS: &str = "name";
 /// Keep reason of a `name` entry matched to an OEWN noun.
 const OEWN_NAME: &str = "oewn_name";
 
-/// Why a relation item's word is not stored, or `None` if it is a term.
+/// Why a relation item's word is not stored, or `None` if it is a term: `no_word`,
+/// `not_a_term.<rule>` ([`crate::terms::not_a_term`]) or `self`.
 fn relation_skip(word: &str, head_fold: &str) -> Option<&'static str> {
     if word.is_empty() {
         return Some("no_word");
     }
-    if word.contains([':', '[', ']', '<', '>', '{', '}']) {
-        return Some("not_a_term");
+    if let Some(rule) = crate::terms::not_a_term(word) {
+        return Some(match rule {
+            "markup" => "not_a_term.markup",
+            "no_alnum" => "not_a_term.no_alnum",
+            "quotes" => "not_a_term.quotes",
+            _ => "not_a_term.too_long",
+        });
     }
     if fold(word) == head_fold {
         return Some("self");
     }
     None
+}
+
+/// Whether a Wiktionary relation label is the gloss of the opposite sense ("antonym(s) of
+/// “...”"), which is treated as no label (SPEC "Synonyms view").
+fn is_antonym_label(label: &str) -> bool {
+    let l = label.trim_start().as_bytes();
+    ["antonym(s) of", "antonyms of", "antonym of"]
+        .iter()
+        .any(|p| l.len() >= p.len() && l[..p.len()].eq_ignore_ascii_case(p.as_bytes()))
 }
 
 /// Shares one `Arc` between consecutive items with the same label.
@@ -102,11 +126,46 @@ type PendingTranslation = (Option<u32>, Option<Arc<str>>, Box<str>, String);
 /// Where a translation or relation sits: the sense if matched, else the label.
 type SenseKey = (Option<u32>, Option<Arc<str>>);
 
+/// A Wiktionary relation of one line before it is stored.
+struct PendingRelation {
+    sense: Option<u32>,
+    label: Option<Arc<str>>,
+    kind: RelKind,
+    term: Box<str>,
+}
+
 /// The usable data of one line, before deciding whether to keep it.
 #[derive(Default)]
 struct Collected {
     translations: Vec<PendingTranslation>,
-    relations: Vec<RelData>,
+    relations: Vec<PendingRelation>,
+}
+
+/// A relation list of an entry or a sense, with its kind.
+type RelationField<'a> = (&'a [RawRelated], RelKind);
+
+/// The relation lists of a sense, with their kinds (`derived` is not imported).
+fn sense_relations(s: &RawSense) -> [RelationField<'_>; 6] {
+    [
+        (&s.synonyms, RelKind::Synonym),
+        (&s.antonyms, RelKind::Antonym),
+        (&s.hyponyms, RelKind::Narrower),
+        (&s.hypernyms, RelKind::Broader),
+        (&s.coordinate_terms, RelKind::Sibling),
+        (&s.related, RelKind::Related),
+    ]
+}
+
+/// The entry-level relation lists, with their kinds.
+fn entry_relations(e: &RawEntry) -> [RelationField<'_>; 6] {
+    [
+        (&e.synonyms, RelKind::Synonym),
+        (&e.antonyms, RelKind::Antonym),
+        (&e.hyponyms, RelKind::Narrower),
+        (&e.hypernyms, RelKind::Broader),
+        (&e.coordinate_terms, RelKind::Sibling),
+        (&e.related, RelKind::Related),
+    ]
 }
 
 impl Collected {
@@ -144,14 +203,23 @@ impl Collected {
         for r in items {
             let word = r.word.as_deref().map(str::trim).unwrap_or("");
             if let Some(reason) = relation_skip(word, head_fold) {
+                if reason.starts_with("not_a_term") {
+                    bump(c, "en.relations.skipped.not_a_term");
+                }
                 bump(c, &format!("en.relations.skipped.{reason}"));
                 continue;
             }
-            self.relations.push(RelData {
+            let label = match r.sense.as_deref() {
+                Some(l) if is_antonym_label(l) => {
+                    bump(c, "en.relations.antonym_label_dropped");
+                    None
+                }
+                l => l,
+            };
+            self.relations.push(PendingRelation {
                 sense,
-                label: labels.get(r.sense.as_deref()),
+                label: labels.get(label),
                 kind,
-                source: RelSource::Wikt,
                 term: word.into(),
             });
         }
@@ -163,6 +231,7 @@ pub(crate) fn handle(
     entry: RawEntry,
     store: &mut Store,
     oewn: Option<&Oewn>,
+    moby: Option<&Moby>,
     c: &mut Counters,
 ) -> Option<&'static str> {
     let word = entry.word.trim();
@@ -186,22 +255,9 @@ pub(crate) fn handle(
         } else if let Some(s) = real_sense(LANG, sense, false, &mut store.tags, c) {
             let ord = Some(real.len() as u32);
             got.translations(&sense.translations, ord, &mut labels, c);
-            got.relations(
-                &sense.synonyms,
-                RelKind::Syn,
-                ord,
-                &head_fold,
-                &mut labels,
-                c,
-            );
-            got.relations(
-                &sense.antonyms,
-                RelKind::Ant,
-                ord,
-                &head_fold,
-                &mut labels,
-                c,
-            );
+            for (items, kind) in sense_relations(sense) {
+                got.relations(items, kind, ord, &head_fold, &mut labels, c);
+            }
             real.push(s);
         } else {
             bump(c, "en.senses.no_gloss");
@@ -216,22 +272,9 @@ pub(crate) fn handle(
     }
 
     got.translations(&entry.translations, None, &mut labels, c);
-    got.relations(
-        &entry.synonyms,
-        RelKind::Syn,
-        None,
-        &head_fold,
-        &mut labels,
-        c,
-    );
-    got.relations(
-        &entry.antonyms,
-        RelKind::Ant,
-        None,
-        &head_fold,
-        &mut labels,
-        c,
-    );
+    for (items, kind) in entry_relations(&entry) {
+        got.relations(items, kind, None, &head_fold, &mut labels, c);
+    }
 
     let in_oewn = oewn.is_some_and(|o| o.group(word, pos).is_some());
     let name_in_oewn = pos == NAME_POS && oewn.is_some_and(|o| o.group(word, "noun").is_some());
@@ -243,6 +286,8 @@ pub(crate) fn handle(
         "oewn"
     } else if name_in_oewn {
         OEWN_NAME
+    } else if moby.is_some_and(|m| m.is_headword_fold(&head_fold)) {
+        "moby"
     } else {
         let other_pos = oewn.is_some_and(|o| {
             ["noun", "verb", "adj", "adv"]
@@ -271,6 +316,20 @@ pub(crate) fn handle(
         .iter()
         .map(|t| store.tags.intern(&t.3))
         .collect();
+    let rels: Vec<RelData> = got
+        .relations
+        .into_iter()
+        .map(|r| {
+            RelData::new(
+                r.sense,
+                r.label.map_or(0, |l| store.rel_labels.intern(&l)),
+                store.rel_terms.intern(&r.term),
+                0,
+                r.kind,
+                RelSource::Wiktionary,
+            )
+        })
+        .collect();
     let e = store.entry_mut(idx);
     if e.ipa.is_none() {
         e.ipa = ipa.map(Into::into);
@@ -290,8 +349,8 @@ pub(crate) fn handle(
             tags,
         });
     }
-    for mut r in got.relations {
-        r.sense = r.sense.map(|s| s + base);
+    for mut r in rels {
+        r.set_sense(r.sense().map(|s| s + base));
         en.relations.push(r);
     }
     add_forms(LANG, idx, &entry, store, c);
@@ -340,7 +399,7 @@ fn pending_labels<'a>(
 }
 
 /// Matches labels to senses in one English entry, then drops the matching text.
-fn resolve_entry(e: &mut crate::store::EntryData, c: &mut Counters) {
+fn resolve_entry(e: &mut crate::store::EntryData, rel_labels: &Interner, c: &mut Counters) {
     let Some(en) = e.en.as_mut() else { return };
     let senses: Vec<SenseText> = e
         .senses
@@ -374,30 +433,38 @@ fn resolve_entry(e: &mut crate::store::EntryData, c: &mut Counters) {
         }
     }
 
-    let r_labels: Vec<Arc<str>> = pending_labels(
-        en.relations
-            .iter()
-            .filter(|r| !t_match.contains_key(r.label.as_deref().unwrap_or("")))
-            .map(|r| (r.sense, r.label.as_ref())),
-    );
+    // Distinct relation labels that still need a sense and are no translation label, in
+    // first-appearance order.
+    let mut seen: HashSet<u32> = HashSet::new();
+    let r_labels: Vec<Arc<str>> = en
+        .relations
+        .iter()
+        .filter(|r| {
+            r.sense().is_none()
+                && r.label != 0
+                && !t_match.contains_key(rel_labels.get(r.label))
+                && seen.insert(r.label)
+        })
+        .map(|r| Arc::from(rel_labels.get(r.label)))
+        .collect();
     let r_match = match_labels(&r_labels, &senses, c, "relation_labels");
     for r in &mut en.relations {
-        if r.sense.is_none()
-            && let Some(l) = &r.label
+        if r.sense().is_none()
+            && let Some(l) = rel_labels.get_opt(r.label)
         {
-            r.sense = match t_match.get(l) {
+            r.set_sense(match t_match.get(l) {
                 Some(s) => {
                     bump(c, "en.relations.label_from_translations");
                     *s
                 }
                 None => r_match[l],
-            };
+            });
         }
     }
 }
 
-/// Deduplicates translations and relations of one entry (keeping the first of each key).
-fn dedupe(en: &mut EnData, c: &mut Counters) {
+/// Deduplicates the translations of one entry (keeping the first of each key).
+fn dedupe_translations(en: &mut EnData, c: &mut Counters) {
     let n = en.translations.len();
     let mut seen: HashSet<(Box<str>, SenseKey)> = HashSet::new();
     en.translations.retain(|t| {
@@ -413,34 +480,25 @@ fn dedupe(en: &mut EnData, c: &mut Counters) {
         "en.translations.duplicates_removed",
         (n - en.translations.len()) as u64,
     );
-
-    let n = en.relations.len();
-    let mut seen: HashSet<(RelKind, RelSource, String, SenseKey)> = HashSet::new();
-    en.relations.retain(|r| {
-        let label = if r.sense.is_none() {
-            r.label.clone()
-        } else {
-            None
-        };
-        seen.insert((r.kind, r.source, fold(&r.term), (r.sense, label)))
-    });
-    bump_by(
-        c,
-        "en.relations.duplicates_removed",
-        (n - en.relations.len()) as u64,
-    );
 }
 
-/// After the stream pass: matches labels, adds OEWN relations and OEWN-only entries, and
-/// deduplicates.
-pub(crate) fn finish(store: &mut Store, oewn: Option<&Oewn>, c: &mut Counters) {
-    for e in store.entries_mut() {
-        if e.lang == LANG {
-            resolve_entry(e, c);
+/// After the stream pass: matches labels, adds OEWN relations and OEWN-only entries, attaches
+/// the Moby Thesaurus, then orders and deduplicates every entry's relations.
+///
+/// Takes the word lists by value: WordNet is dropped as soon as the Moby terms are attached; the
+/// Moby Thesaurus is kept until the relations are ordered (it ranks terms).
+pub(crate) fn finish(store: &mut Store, oewn: Option<Oewn>, moby: Option<Moby>, c: &mut Counters) {
+    {
+        let (entries, _, rel_labels) = store.rel_parts();
+        for e in entries.iter_mut() {
+            if e.lang == LANG {
+                resolve_entry(e, rel_labels, c);
+            }
         }
     }
 
-    if let Some(o) = oewn {
+    let mut oewn_rows = None;
+    if let Some(o) = oewn.as_ref() {
         // (word, pos) -> the kept entry with the lowest etymology number.
         let mut kept: HashMap<(&str, &str), (i64, u32)> = HashMap::new();
         for (i, e) in store.entries().iter().enumerate() {
@@ -484,65 +542,59 @@ pub(crate) fn finish(store: &mut Store, oewn: Option<&Oewn>, c: &mut Counters) {
             bump(c, "en.dropped.name_noun_kept");
         }
 
+        // The entry of each lemma group: the kept one, or a new OEWN-only entry.
+        let mut group_entry: Vec<Option<u32>> = Vec::with_capacity(o.groups.len());
         for (gi, g) in o.groups.iter().enumerate() {
-            let defs: Vec<&Arc<str>> = g
-                .senses
-                .iter()
-                .filter_map(|s| o.synsets[s.synset as usize].definition.as_ref())
-                .collect();
             let idx = match targets[gi] {
                 Some((i, name)) => {
                     bump(c, "en.oewn.attached");
                     if name {
                         bump(c, "en.oewn.attached_name");
                     }
-                    i
-                }
-                None if defs.is_empty() => {
-                    bump(c, "en.oewn.no_definitions");
-                    continue;
+                    Some(i)
                 }
                 None => {
-                    let i = store.entry(LANG, &g.lemma, g.pos, 0, c);
-                    let e = store.entry_mut(i);
-                    e.ipa = g.ipa.clone();
-                    e.senses = defs.iter().map(|d| SenseData::plain(d)).collect();
-                    bump(c, "en.entries.oewn_only");
-                    i
+                    let defs: Vec<&Arc<str>> = g
+                        .senses
+                        .iter()
+                        .filter_map(|s| o.synsets[s.synset as usize].definition.as_ref())
+                        .collect();
+                    if defs.is_empty() {
+                        bump(c, "en.oewn.no_definitions");
+                        None
+                    } else {
+                        let i = store.entry(LANG, &g.lemma, g.pos, 0, c);
+                        let e = store.entry_mut(i);
+                        e.ipa = g.ipa.clone();
+                        e.senses = defs.iter().map(|d| SenseData::plain(d)).collect();
+                        bump(c, "en.entries.oewn_only");
+                        Some(i)
+                    }
                 }
             };
-            let head_fold = fold(&g.lemma);
-            let en = store.entry_mut(idx).en.get_or_insert_with(Box::default);
-            for s in &g.senses {
-                let syn = &o.synsets[s.synset as usize];
-                let label = syn.definition.clone();
-                let members = syn.members.iter().map(|&m| (RelKind::Syn, m));
-                let ants = s.antonyms.iter().map(|&m| (RelKind::Ant, m));
-                for (kind, m) in members.chain(ants) {
-                    let term = &o.groups[m as usize].lemma;
-                    if m as usize == gi || fold(term) == head_fold {
-                        continue;
-                    }
-                    en.relations.push(RelData {
-                        sense: None,
-                        label: label.clone(),
-                        kind,
-                        source: RelSource::Oewn,
-                        term: term.clone(),
-                    });
-                }
-            }
+            group_entry.push(idx);
         }
+        oewn_rows = Some(relations::add_oewn(store, o, &group_entry, c));
     }
 
+    if let Some(m) = moby.as_ref() {
+        relations::attach_moby(store, oewn.as_ref().zip(oewn_rows.as_ref()), m, c);
+    }
+    drop((oewn, oewn_rows));
+
+    let (entries, rel_terms, _) = store.rel_parts();
+    let info = relations::TermInfo::new(rel_terms, moby.as_ref());
+    let rel_terms = &*rel_terms;
+    let mut cx = relations::OrderCx::new(rel_terms, &info, moby.as_ref());
     let mut n_en = 0u64;
-    for e in store.entries_mut() {
+    for e in entries.iter_mut() {
         if e.lang != LANG || e.dropped {
             continue;
         }
         n_en += 1;
         if let Some(en) = e.en.as_mut() {
-            dedupe(en, c);
+            dedupe_translations(en, c);
+            relations::order_and_dedupe(&mut en.relations, &e.word, &mut cx, c);
         }
     }
     bump_by(c, "en.entries.total", n_en);
@@ -555,19 +607,31 @@ mod tests {
     #[test]
     fn relation_skip_rules() {
         assert_eq!(relation_skip("", "dog"), Some("no_word"));
-        assert_eq!(relation_skip("Thesaurus:dog", "dog"), Some("not_a_term"));
         assert_eq!(
-            relation_skip("see Thesaurus:dog", "dog"),
-            Some("not_a_term")
+            relation_skip("Thesaurus:dog", "dog"),
+            Some("not_a_term.markup")
         );
-        assert_eq!(relation_skip("mul:MWI", "dog"), Some("not_a_term"));
+        assert_eq!(relation_skip("—", "dog"), Some("not_a_term.no_alnum"));
+        assert_eq!(relation_skip("“a dog”", "dog"), Some("not_a_term.quotes"));
         assert_eq!(
-            relation_skip("binder[Appendix:Glossary", "dog"),
-            Some("not_a_term")
+            relation_skip(&"x".repeat(61), "dog"),
+            Some("not_a_term.too_long")
         );
+        // Diacritics fold: `Dóg` is the headword.
+        assert_eq!(relation_skip("Dóg", "dog"), Some("self"));
         assert_eq!(relation_skip("Dog", "dog"), Some("self"));
         assert_eq!(relation_skip("hound", "dog"), None);
         assert_eq!(relation_skip("o'clock", "dog"), None);
+    }
+
+    #[test]
+    fn antonym_labels() {
+        assert!(is_antonym_label(
+            "antonym(s) of “having the colour of blood”"
+        ));
+        assert!(is_antonym_label("Antonyms of x"));
+        assert!(!is_antonym_label("antonymous"));
+        assert!(!is_antonym_label("animal"));
     }
 
     #[test]

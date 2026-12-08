@@ -37,13 +37,15 @@ Outside those two cases everything works 100% offline, for as long as needed. Al
 | ES→EN | kaikki.org raw English-Wiktionary extract, entries with `lang_code == "es"` | `raw-wiktextract-data.jsonl.gz` (~3 GB gz, ~25 GB uncompressed), stored filtered as `kaikki-es-en.jsonl.gz` | CC-BY-SA 4.0 + GFDL |
 | EN→ES | same file, entries with `lang_code == "en"` | (same as above) | CC-BY-SA 4.0 + GFDL |
 | EN synonyms | **Open English WordNet** (latest yearly release, WN-LMF XML) **[decision]** | `english-wordnet-20XX.xml.gz` | CC-BY 4.0 |
-| EN synonyms | `synonyms` / `antonyms` fields of the English kaikki entries | (same kaikki file) | CC-BY-SA 4.0 + GFDL |
+| EN synonyms | `synonyms` / `antonyms` / `hyponyms` / `hypernyms` / `coordinate_terms` / `related` fields of the English kaikki entries | (same kaikki file) | CC-BY-SA 4.0 + GFDL |
+| EN synonyms | **Moby Thesaurus II** (Grady Ward), Project Gutenberg #3202, from the `words/moby` mirror **[decision, CP8]** | `moby-thesaurus.txt` (~25 MB, plain text) | Public domain |
 
 Notes:
 - **Open English WordNet over Princeton WordNet 3.1:** Princeton WordNet is no longer maintained. OEWN is its maintained successor and has the same structure. Princeton's license is BSD-style, not CC-BY-SA, so the v0 note "license notes (CC-BY-SA)" was not right for WordNet either way.
 - **Share-alike:** `dict.db` is a derivative of Wiktionary, so any `dict.db` that is distributed is CC-BY-SA 4.0. The app code keeps its own license.
 - **Why the raw dump:** kaikki's per-language files (`kaikki.org-dictionary-<Lang>.jsonl`) are deprecated and due for removal. The raw dump is the supported format. (kaikki's `es-extract` comes from *Spanish* Wiktionary, so its glosses are in Spanish and it is not usable here.)
 - **Filtered at download time:** the full dump is about 2.9 GB because it covers every language in English Wiktionary. `xtask fetch` streams it (download → gunzip → filter → gzip) and never stores the full dump. Two filters run: it keeps only entries with `lang_code` `es` or `en`, and it removes every translation that is not Spanish (in the top-level `translations` and in each sense's `translations`). It also removes the `categories` lists (top level and per sense), which are Wiktionary maintenance data and are never used. Every other field is kept, so later checkpoints can still use it. The result is `data/raw/kaikki-es-en.jsonl.gz`, which is what the importer reads. Once `dict.db` is built, `data/raw/` can be deleted.
+- **Moby Thesaurus:** 30,259 headwords and 2.5M synonym pairs, broad and literary, which suits writing narrative. It has no parts of speech, senses or ranking, so the importer attaches its words to WordNet senses (see "Synonyms view"). The file is fetched from `https://raw.githubusercontent.com/words/moby/master/words.txt`: Gutenberg's own server refuses this file (`503 Response object too large`) and its mirrors are slow. The mirror's content equals Gutenberg's `mthesaur.txt` except that it ends with a newline and repairs one line that Gutenberg's copy splits in two. Format: one line per headword, `headword,term,term,...`, CRLF line ends, ASCII.
 - **Examples:** only short usage examples are imported. Quotations (kaikki example `type == "quotation"`, or any example with a `ref`) are dropped in both languages. They are mostly dated literary citations (550k English ones, averaging 300 characters) that document a word's history, not its use.
 - **Sources, no pinning:** `data/sources.toml` lists each source's URL, license and attribution. Checksums are not pinned: kaikki serves only mutable "latest" URLs, regenerated about weekly, with no dated archives.
 - **Update step:** `xtask fetch` is the only networked step, and it is run only when someone wants fresh data. It downloads into `data/raw/` and writes `data/raw/manifest.toml`. For each file the manifest records the URL, the download time, the HTTP `Last-Modified`, and the SHA-256 and size of both the upstream bytes and the stored file. For the kaikki dump it also records the number of lines read and kept. The importer runs offline and copies the manifest into `meta`, so the About screen shows exactly which data the DB was built from.
@@ -68,7 +70,7 @@ data/
 ```
 
 - `importer` is a library plus a thin CLI binary, so the app can run the same import in-process for an update (checkpoint 7).
-- `importer` reads the raw dumps by **streaming**, one JSONL line at a time and the XML as a stream. It never loads a whole file into memory, so peak RSS stays under 1 GB even on the English dump.
+- `importer` reads the raw dumps by **streaming**, one JSONL line at a time and the XML as a stream. It never loads a whole file into memory. Peak RSS is measured and recorded but has no hard limit during development **[decision, CP8]**; it was about 945 MB with Moby.
   - It writes to `dict.db.tmp`, then runs `ANALYZE`, FTS `optimize` and `VACUUM`, and then renames the file atomically to `dict.db`.
   - The result is deterministic: the same inputs give an identical DB. Rows are inserted in sorted order. The one exception is `meta.built_at`, the build time in Unix seconds (`SOURCE_DATE_EPOCH` if set, or a value passed by the caller), which About shows as "Built". **[decision, final review]**
   - It prints import stats (rows per table, skipped lines and their reasons) and writes them to `meta`.
@@ -100,14 +102,18 @@ taggroups(id INT, tagset INT, PRIMARY KEY(id, tagset)) WITHOUT ROWID;
 forms(entry_id INT, ord INT, form TEXT, form_fold TEXT NULL,  -- form_fold NULL when equal to form
       taggroup INT, PRIMARY KEY(entry_id, ord)) WITHOUT ROWID; -- one row per (entry, form)
 -- forms_flat: a view with the logical rows (form, form_fold, entry_id, tags), for debugging
-relations(entry_id INT, sense_id INT NULL, kind TEXT,       -- 'syn' | 'ant'
-          sense_label TEXT NULL,                            -- wikt: sense label; oewn: synset definition (groups synonyms)
-          term TEXT, source TEXT);                          -- 'oewn' | 'wikt'
--- text columns are NOT NULL except ipa, tags, examples.translation, relations.sense_id; meta is WITHOUT ROWID
+rel_labels(id INTEGER PRIMARY KEY, label TEXT UNIQUE);     -- each relation group label stored once
+relations(entry_id INT, ord INT,                            -- ord: display order within the entry
+          sense_id INT NULL, kind TEXT,                     -- 'syn' | 'ant' | 'similar' | 'narrower' | 'broader' | 'sibling' | 'related'
+          label_id INT NULL,                                -- rel_labels: wikt sense label; oewn and moby: synset definition
+          term TEXT, source TEXT,                           -- 'oewn' | 'wikt' | 'moby'
+          flags INTEGER NOT NULL DEFAULT 0,                 -- bit 0: offensive (see "Synonyms view")
+          PRIMARY KEY(entry_id, ord)) WITHOUT ROWID;
+-- text columns are NOT NULL except ipa, tags, examples.translation, relations.sense_id, relations.label_id; meta is WITHOUT ROWID
 CREATE INDEX ... ON entries(lang, word_fold);
 CREATE INDEX ... ON forms(coalesce(form_fold, form));
 CREATE INDEX ... ON translations(target_lang, term_fold);  -- plus translations(sense_id)
--- plus senses(entry_id, ord), examples(sense_id, ord), relations(entry_id)
+-- plus senses(entry_id, ord), examples(sense_id, ord); relations needs no index (its primary key is entry_id, ord)
 CREATE VIRTUAL TABLE gloss_fts USING fts5(gloss, content='senses', content_rowid='id', tokenize='unicode61 remove_diacritics 2');
 
 -- user.db
@@ -143,7 +149,49 @@ favorites(lang TEXT, word TEXT, pos TEXT, added_ts INTEGER, PRIMARY KEY(lang, wo
   - **Attaching translations to senses:** a translation's `sense` is a short translation-table label ("animal", "male canine", "contented, joyous"). It almost never equals a gloss: in the 2026-10-30 dump, 652 of 146,597 do. The importer matches labels to senses with a word-overlap score and an order constraint, because translation tables follow sense order (a monotonic alignment). A label with no confident match keeps `sense_id NULL`. The label is always stored, so the UI can show "animal: perro" either way. The same matching applies to Wiktionary synonyms that carry a `sense` label.
   - The secondary source is the reverse index of ES→EN glosses (`source='gloss'`). It is shown below the primary results with less emphasis. When a query has no primary hits, the GUI and the CLI both show the first reverse hit's entry. **[decision, final review]**
 - **Merging duplicates:** the dedupe key is `(lang, word, pos, etym_no)` for entries. For translations and relations it is `(normalized term, sense)`. Synonyms from OEWN and from Wiktionary are unioned, and the `source` of each is kept.
+- **Synonyms view [decision, CP8]:** for writing, exact synonyms are not enough, so the view also shows words that are close in meaning, ranked by how close they are. See "Synonyms view" below.
 - **Direction toggle:** ES→EN / EN→ES / Synonyms. The last direction used is remembered. Words spelled the same in both languages (`once`, `red`, `sale`) follow the toggle; the app does not auto-detect the language.
+
+## Synonyms view
+
+Relations exist for `en` entries only. Every relation row has a `kind`:
+
+| kind | From OEWN (per synset of the entry; `sense_label` = synset definition) | From Wiktionary (kaikki field) | Shown as |
+|---|---|---|---|
+| `syn` | other members of the synset | `synonyms` | Synonyms |
+| `similar` | members of `similar` and `also` targets, plus the lemma of sense-level `similar`/`also` targets (e.g. act → act up) | — | Synonyms (after `syn`) |
+| `narrower` | members of `hyponym` targets (not `instance_hyponym`) | `hyponyms` | More specific |
+| `sibling` | nouns only: members of the other hyponyms of each `hypernym` target, only when that hypernym has at most 25 hyponyms | `coordinate_terms` | Same kind |
+| `broader` | members of `hypernym` targets (not `instance_hypernym`) | `hypernyms` | More general |
+| `related` | — | `related` | Related |
+| `ant` | `SenseRelation relType="antonym"` | `antonyms` | Antonyms |
+
+- Wiktionary relations carrying a `sense` label go through the same label-to-sense matcher as synonyms. Wiktionary labels that start with `antonym(s) of` are treated as no label.
+- **Not a term (dropped, all sources):** a term containing `:` or a markup character (`[ ] < > { }`), which covers namespace links (`Thesaurus:`, `Category:`, `w:`, `mul:`) and loses only a handful of real terms such as `4:20`; a term with no letter or digit (`—`, `=`, `?`); a term containing `“`, `”` or ` · `; a term longer than 60 characters (prose fragments).
+- **Moby** rows are `kind='syn'`, `source='moby'`. A Moby headword's terms are attached to one OEWN synset each:
+  - The neighbourhood `N(s)` of a synset `s` of the headword (any part of speech) is the members of `s` and of its `similar`, `also`, `hyponym` and `hypernym` targets, minus the headword.
+  - `score(x, s)` = the number of words `n` in `N(s)` whose own Moby list contains `x`, plus 3 if `x` is itself in `N(s)`.
+  - `x` goes to the synset with the highest score, if that score is ≥ 2. Ties go to the synset that comes first in the entry's sense order. The row's `sense_label` is that synset's definition, and it belongs to the `en` entry of the synset's part of speech.
+  - Terms with no synset scoring ≥ 2 are "unattached". They go to the `en` entry of the headword with the most senses (ties: noun, verb, adj, adv, other), with `sense_label` NULL, in Moby's order.
+  - A Moby headword with no `en` entry is skipped and counted in the import stats.
+  - Measured on 20 test words, this puts walk → stroll, saunter, amble, trudge, traipse, slink under "use one's feet to advance", and sad → melancholy, mournful, doleful, sorrowful under "experiencing or showing sorrow".
+- **Moby and parts of speech:** if a Moby term `x` is a known word (an OEWN lemma or an `en` entry), only synsets of a part of speech that `x` has are candidates for it. An unattached term goes to the headword's `en` entry with the most senses among those whose part of speech `x` has; if `x` is unknown or none matches, it goes to the headword's entry with the most senses, as above.
+- **Moby tie details [decision, CP8 review]:** a Moby headword matches OEWN lemmas and entries by exact spelling first, and by fold only if there is no exact match. Candidate synsets across parts of speech are ordered by their entry's sense count (most first), then noun, verb, adj, adv, then sense order. Unattached ties after the part-of-speech rule go to the lowest `etym_no`, then the lowest entry id. A Moby file that is present but yields no headword or no pair is an error (a saved error page, not a thesaurus), and a leading UTF-8 BOM is ignored.
+- **Keep rule:** an English kaikki entry is also kept if it has any relation of the new kinds or is a Moby headword. This keeps many rare words (about 345k `en` entries in all); rare, archaic and literary words are wanted, since the app is used to write narrative.
+- **Deduplication:** within one entry, a term appears at most once among the non-antonym kinds, and never equals the headword (folded comparison). Spelling variants count as the same term: the comparison key is the fold with hyphens, spaces, apostrophes and periods removed, a final `our` → `or`, `ise`/`yse` → `ize`/`yze` and `isation` → `ization`, a final `tre` → `ter`, `ae`/`oe` → `e`; the first spelling in row order is kept (jewelry/jewellery shows once). If it occurs more than once, an occurrence in a meaning group beats one in an unlabelled group: Wiktionary rows with neither a matched sense nor a label, and the unattached Moby group. Otherwise only its first occurrence in row order (below) is kept. Example: Wiktionary lists stroll, saunter and amble as unlabelled hyponyms of `walk`; they belong under the OEWN sense "use one's feet to advance", where Moby attaches them. Within a meaning group the kind precedence is `syn` (oewn, wikt) > `similar` > `narrower` > `syn` (moby, attached) > `sibling` > `broader` > `related`. Antonyms are deduplicated separately, with the same rule.
+- **Row order** (`relations.ord`, the display order). Deduplication runs first, on the base order: meaning groups (sense-attached rows, then Wiktionary label groups, then OEWN synset groups in sense order), then the unlabelled Wiktionary group, then the unattached Moby group; within a group, kind in the precedence above, then source order (oewn, wikt). Then the order is refined **[decision, CP8 review]**:
+  - **Groups:** meaning groups with a core size of 3 or more come first, then the others, each set in its base order. The core size is the number of oewn/wikt terms (not Moby) in the group's Synonyms (`syn`, `similar`) and More specific tiers after deduplication. Then the unlabelled Wiktionary group, then the unattached Moby group. (Size buckets were tried and dropped: they put sad's and cold's main senses fifth.) The loader shows groups in `ord` order and never re-sorts them.
+  - **Terms within a tier,** a stable sort by: offensive last; then, only in the unlabelled Wiktionary group and in every Related tier, compounds of the headword last (the folded term contains the folded headword and is longer); then terms "endorsed by Moby" first (`x` is in the headword's Moby list, or the headword is in `x`'s); then by Moby overlap, highest first: `|L(h) ∩ L(x)| / sqrt(|L(h)|·|L(x)|)`, where `L(w)` is the folded Moby list of `w` (0 if either is not a Moby headword); then the base order. In the Synonyms tier the three blocks (syn oewn/wikt, then similar, then attached Moby) stay in that order and each is sorted on its own; attached Moby terms sort by offensive last, attachment score (highest first), overlap, then Moby order. (Overlap first was tried and gave no better tops.)
+  - **The unattached Moby group:** offensive last, then terms whose part of speech does not match the entry (known words only), then overlap, then Moby order.
+  - Measured effect: walk's "More specific" starts traipse, stroll, saunter, waddle, amble instead of tramp down, trample.
+- **Offensive terms:** a fixed list of about 35 unambiguous slurs (in the importer; words that are slurs only in some senses, such as coon or gyp, are not on it) sets bit 0 of `relations.flags`. They are kept, because a writer may need them, but sorted last and marked.
+- **Display:**
+  - In the Synonyms direction, each meaning group shows these tiers in order: **Synonyms** (`syn` from oewn/wikt, then `similar`, then attached Moby `syn`), **More specific**, **Same kind**, **More general**, **Related**, **Antonyms**. The unattached Moby group comes last, titled "More from Moby Thesaurus (all senses)".
+  - A Synonyms tier that holds only attached Moby terms is titled **Close in meaning** instead (those are thesaurus neighbours, not WordNet or Wiktionary synonyms).
+  - Each tier shows its first 15 terms, then a "+N more" link that expands the tier; the link never breaks across lines. A Same kind tier starts folded (no terms shown, only "+N more") when its group has no Synonyms/Close in meaning tier and no More specific tier. Every term stays clickable.
+  - Offensive terms are shown with "(offensive)" after them, in the GUI, the plain text and the CLI.
+  - The ES→EN and EN→ES directions show only `syn` and `ant` from oewn and wikt, as before.
+  - Copy as plain text and `dict-cli` print every tier, without truncation.
 
 ## Core features
 - One search box with the direction toggle
@@ -228,7 +276,22 @@ favorites(lang TEXT, word TEXT, pos TEXT, added_ts INTEGER, PRIMARY KEY(lang, wo
    - The button asks for confirmation and shows the download size (about 3 GB) and the expected time. The update then runs in the background with progress and can be cancelled: download → filter → import into `dict.db.tmp` in the platform data dir → atomic swap → reopen. The old DB stays in use until the swap. A failure or cancel leaves it untouched. **[decision, final review]** Before the swap the new DB is opened and must have entries in both languages and translations in both directions; the import fails on an empty dump. The new file is fsynced before the rename. `<data dir>/update.lock` lets only one window update at a time; a second one is refused without touching anything.
    - On Windows, a rename over a `dict.db` that is still open fails. The app must close its connection before the swap and retry or reopen after it.
    - The downloaded dump is not kept: it is filtered while streaming, and the filtered file is deleted after the import.
-   *Done when:* the update completes on macOS and Windows with the real sources, peak RSS during the update is under 1 GB, a cancel at any stage leaves the old DB working, and the offline CI check still passes (`updater` pruned).
+   *Done when:* the update completes on macOS and Windows with the real sources, a cancel at any stage leaves the old DB working, and the offline CI check still passes (`updater` pruned).
+
+8. **Richer English synonyms.** Implement "Synonyms view": the new relation kinds from OEWN and Wiktionary, and the Moby Thesaurus as a new source with sense attachment.
+   - `moby` is added to `data/sources.toml`, so `xtask fetch` and the in-app update download it like the other sources. The importer reads it from the data dir, rejects a file whose last line does not end in a newline (truncation), accepts CRLF and LF, and skips empty terms (Moby lines can end with a comma). The fixtures crate gets a Moby generator.
+   - The import stats record rows per relation kind and source, attached and unattached Moby terms, and skipped Moby headwords.
+   *Done when:*
+   - in the Synonyms view, `necklace` (noun) lists chain, strand, choker, collar, bead, bracelet and bangle, and its Moby group includes locket and torque
+   - `walk` (verb) lists stroll, saunter, amble and trudge under "use one's feet to advance"
+   - `look` (verb) lists gaze, stare, glance and peek
+   - `sword` lists rapier, cutlass, saber and broadsword
+   - `smile` (verb) lists grin, beam, smirk and simper
+   - `sad` lists melancholy and doleful under a sorrow sense (a Wiktionary sense or an OEWN synset whose gloss mentions sorrow), not in an unlabelled group
+   - the headword never appears in its own lists, and a term appears at most once per entry outside the antonyms
+   - the full import stays under 15 minutes, and its peak RSS is recorded (no limit, see "Architecture")
+   - the DB size is recorded (the first CP8 build was 710 MB: 181 MB of it was synset definitions repeated on every row, which `rel_labels` removes), and `meta.schema_version` is 3
+   - the lookup, cold-start and idle-memory targets still hold with the new DB
 
 ## Performance targets (and how they are measured)
 
@@ -269,4 +332,5 @@ All targets are measured on a reference machine, which is recorded in the CSV (e
 - Tatoeba example sentences (CC-BY 2.0 FR)
 - "Did you mean" suggestions for misspellings (trigram or edit-distance)
 - Spanish synonyms view (the data is already present in the ES entries)
+- Further synonym sources measured in the CP8 research and not adopted (yet): the Spanish wordnet of the Multilingual Central Repository via OMW (`omw-es`, CC BY 3.0, linked by `ili`) and the LibreOffice Spanish thesaurus (`th_es_v2.dat`)
 - Notarization, an MSI installer, auto-update

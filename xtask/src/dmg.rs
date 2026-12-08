@@ -93,7 +93,7 @@ fn build(
     version: &str,
     args: &DmgArgs,
 ) -> Result<()> {
-    // 1. The folder: the signed app (built in place, no copy of the 300 MB DB), the symlink
+    // 1. The folder: the signed app (built in place, no copy of the ~480 MB DB), the symlink
     // and the readme.
     fs::create_dir_all(&work.dir)?;
     let app = work.dir.join(format!("{APP_NAME}.app"));

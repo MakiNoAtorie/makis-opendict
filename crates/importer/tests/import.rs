@@ -498,7 +498,7 @@ fn noise_lines_are_counted_by_reason() {
 fn meta_contents() {
     let c = db();
     let (_, s) = corpus();
-    assert_eq!(meta(&c, "schema_version").as_deref(), Some("2"));
+    assert_eq!(meta(&c, "schema_version").as_deref(), Some("3"));
     let built = meta(&c, "built_at").expect("built_at");
     built.parse::<u64>().expect("built_at is Unix seconds");
     for t in [
@@ -724,10 +724,11 @@ fn relations(c: &Connection, word: &str, pos: &str) -> Vec<String> {
     strings(
         c,
         "SELECT r.kind || ' ' || r.term || '@' || coalesce(s.ord + 1, '-') || '|'
-                || coalesce(r.sense_label, '') || '|' || r.source
+                || coalesce(l.label, '') || '|' || r.source
          FROM relations r JOIN entries e ON e.id = r.entry_id
          LEFT JOIN senses s ON s.id = r.sense_id
-         WHERE e.lang = 'en' AND e.word = ?1 AND e.pos = ?2 ORDER BY r.rowid",
+         LEFT JOIN rel_labels l ON l.id = r.label_id
+         WHERE e.lang = 'en' AND e.word = ?1 AND e.pos = ?2 ORDER BY r.entry_id, r.ord",
         [word, pos],
     )
 }
@@ -782,13 +783,14 @@ fn happy_translations_and_relations() {
     assert!(has(&t, "afortunado@2|good fortune|"), "{t:?}");
     assert!(has(&t, "dispuesto@3|willing to help|"), "{t:?}");
     let r = relations(&c, "happy", "adj");
-    // OEWN: one group per synset, labelled with the definition, sense_id NULL.
+    // OEWN: one group per synset, labelled with the definition, sense_id NULL. The first
+    // synset's `similar` targets give `similar` rows; its member `glad` and antonym `unhappy`
+    // are already listed by Wiktionary (on senses 3 and 1, which come first), and the later
+    // synsets' members by the first synset, so a term is listed once per entry.
     let def = "enjoying or showing or marked by joy or pleasure";
     for want in [
-        format!("syn glad@-|{def}|oewn"),
-        "syn felicitous@-|marked by good fortune|oewn".to_owned(),
-        "syn well-chosen@-|well expressed and to the point|oewn".to_owned(),
-        format!("ant unhappy@-|{def}|oewn"),
+        format!("similar felicitous@-|{def}|oewn"),
+        format!("similar well-chosen@-|{def}|oewn"),
         // Wiktionary: sense-level items attach to their sense ...
         "syn cheerful@1||wikt".to_owned(),
         "ant unhappy@1||wikt".to_owned(),
@@ -803,8 +805,24 @@ fn happy_translations_and_relations() {
     ] {
         assert!(has(&r, &want), "{want} not in {r:?}");
     }
-    // glad is both a Wiktionary and an OEWN synonym: both kept, each with its source.
-    assert_eq!(r.iter().filter(|x| x.starts_with("syn glad@")).count(), 2);
+    // glad is both a Wiktionary and an OEWN synonym: only the first row (Wiktionary, sense 3)
+    // is kept; the same for the antonym unhappy.
+    assert_eq!(
+        r.iter()
+            .filter(|x| x.contains(" glad@"))
+            .collect::<Vec<_>>(),
+        ["syn glad@3||wikt"]
+    );
+    assert_eq!(
+        r.iter()
+            .filter(|x| x.contains(" unhappy@"))
+            .collect::<Vec<_>>(),
+        ["ant unhappy@1||wikt"]
+    );
+    assert!(
+        !r.iter()
+            .any(|x| x.ends_with("|oewn") && !x.starts_with("similar "))
+    );
     // The headword itself is never its own synonym.
     assert!(!r.iter().any(|x| x.starts_with("syn happy@")));
 }
@@ -1046,7 +1064,7 @@ fn english_sample_view() {
     let happy = importer::sample::sample_lang(path, "happy", "en").unwrap();
     assert!(
         happy.contains(
-            "antonyms (oewn):\n    enjoying or showing or marked by joy or pleasure: unhappy"
+            "similar (oewn):\n    enjoying or showing or marked by joy or pleasure: felicitous, well-chosen"
         ),
         "{happy}"
     );

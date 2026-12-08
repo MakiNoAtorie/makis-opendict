@@ -19,9 +19,11 @@ pub fn sample(db: &Path, word: &str) -> Result<String, Error> {
 }
 
 /// Like [`sample`], for the entries of `lang` (`es` or `en`). An English entry shows, under
-/// each sense, its matched translations and Wiktionary synonyms/antonyms; then the unmatched
-/// translations and relations grouped by label; then the OEWN synonym groups (definition:
-/// members) and antonyms. Every relation line names its source.
+/// each sense, its matched translations and Wiktionary relations (every kind); then the
+/// unmatched translations and relations grouped by label; then the OEWN and Moby relations,
+/// one section per kind and source (`synonyms (oewn):`, `narrower (oewn):`,
+/// `synonyms (moby):`, ...) with one `definition: terms` line per meaning group, the unattached
+/// Moby terms under `(all senses)`. Every relation line names its source.
 pub fn sample_lang(db: &Path, word: &str, lang: &str) -> Result<String, Error> {
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     sample_conn(&conn, word, lang)
@@ -121,8 +123,8 @@ fn write_senses(conn: &Connection, entry_id: i64, out: &mut String) -> Result<()
          WHERE sense_id = ?1 AND source = 'wikt-translations' ORDER BY rowid",
     )?;
     let mut rel = conn.prepare(
-        "SELECT kind, term, sense_label FROM relations
-         WHERE sense_id = ?1 AND source = 'wikt' ORDER BY kind DESC, rowid",
+        "SELECT r.kind, r.term, l.label FROM relations r LEFT JOIN rel_labels l ON l.id = r.label_id
+         WHERE r.sense_id = ?1 AND r.source = 'wikt' ORDER BY r.entry_id, r.ord",
     )?;
     let senses: Vec<(i64, i64, String, Option<String>)> = st
         .query_map([entry_id], |r| {
@@ -237,10 +239,11 @@ fn write_en_unmatched(conn: &Connection, entry_id: i64, out: &mut String) -> Res
         }
     }
     let mut st = conn.prepare(
-        "SELECT kind, coalesce(sense_label, '(no label)'), group_concat(term, ', ') FROM
-           (SELECT kind, sense_label, term, rowid FROM relations
-            WHERE entry_id = ?1 AND sense_id IS NULL AND source = 'wikt' ORDER BY rowid)
-         GROUP BY kind, sense_label ORDER BY min(rowid)",
+        "SELECT kind, coalesce(label, '(no label)'), group_concat(term, ', ') FROM
+           (SELECT r.kind, l.label, r.term, r.ord FROM relations r
+            LEFT JOIN rel_labels l ON l.id = r.label_id
+            WHERE r.entry_id = ?1 AND r.sense_id IS NULL AND r.source = 'wikt' ORDER BY r.ord)
+         GROUP BY kind, label ORDER BY min(ord)",
     )?;
     let rows: Vec<(String, String, String)> = st
         .query_map([entry_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -254,29 +257,59 @@ fn write_en_unmatched(conn: &Connection, entry_id: i64, out: &mut String) -> Res
     Ok(())
 }
 
-/// OEWN synonym groups (`definition: members`) and antonyms.
+/// The section title of a relation kind.
+fn kind_title(kind: &str) -> &str {
+    match kind {
+        "syn" => "synonyms",
+        "ant" => "antonyms",
+        "sibling" => "siblings",
+        k => k,
+    }
+}
+
+/// OEWN and Moby relations: per (kind, source), in kind order (`syn`, `similar`, `narrower`,
+/// `sibling`, `broader`, `related`, `ant`; oewn before moby), one `definition: terms` line per
+/// meaning group in row order.
 fn write_oewn(conn: &Connection, entry_id: i64, out: &mut String) -> Result<(), Error> {
     let mut st = conn.prepare(
-        "SELECT kind, coalesce(sense_label, '-'), group_concat(term, ', ') FROM
-           (SELECT kind, sense_label, term, rowid FROM relations
-            WHERE entry_id = ?1 AND source = 'oewn' ORDER BY rowid)
-         GROUP BY kind, sense_label ORDER BY kind DESC, min(rowid)",
+        "SELECT kind, source, coalesce(label, '(all senses)'), group_concat(term, ', ') FROM
+           (SELECT r.kind, r.source, l.label, r.term, r.ord FROM relations r
+            LEFT JOIN rel_labels l ON l.id = r.label_id
+            WHERE r.entry_id = ?1 AND r.sense_id IS NULL AND r.source IN ('oewn', 'moby')
+            ORDER BY r.ord)
+         GROUP BY kind, source, label ORDER BY min(ord)",
     )?;
-    let rows: Vec<(String, String, String)> = st
-        .query_map([entry_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+    type Row = (String, String, String, String);
+    let rows: Vec<Row> = st
+        .query_map([entry_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
         .collect::<Result<_, _>>()?;
-    let mut last_kind = String::new();
-    for (kind, label, terms) in rows {
-        if kind != last_kind {
-            let title = if kind == "syn" {
-                "synonyms"
-            } else {
-                "antonyms"
-            };
-            let _ = writeln!(out, "  {title} (oewn):");
-            last_kind = kind;
+    let rank = |kind: &str, source: &str| {
+        let k = dict_core::RelationKind::from_db(kind).map_or(usize::MAX, |k| {
+            dict_core::RelationKind::ALL
+                .iter()
+                .position(|&x| x == k)
+                .unwrap_or(usize::MAX)
+        });
+        (k, source != "oewn")
+    };
+    /// `((kind, source), [(label, terms)])`.
+    type Section = ((String, String), Vec<(String, String)>);
+    let mut sections: Vec<Section> = Vec::new();
+    for (kind, source, label, terms) in rows {
+        let key = (kind, source);
+        match sections.iter_mut().find(|s| s.0 == key) {
+            Some(s) => s.1.push((label, terms)),
+            None => sections.push((key, vec![(label, terms)])),
         }
-        let _ = writeln!(out, "    {label}: {terms}");
+    }
+    sections.sort_by_key(|s| rank(&s.0.0, &s.0.1));
+    for ((kind, source), groups) in sections {
+        let _ = writeln!(out, "  {} ({source}):", kind_title(&kind));
+        for (label, terms) in groups {
+            let _ = writeln!(out, "    {label}: {terms}");
+        }
     }
     Ok(())
 }

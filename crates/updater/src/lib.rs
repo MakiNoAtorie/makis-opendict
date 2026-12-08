@@ -5,7 +5,8 @@
 //! wires [`build_update`] and [`swap_in`] into the app.
 //!
 //! # Pipeline ([`build_update`])
-//! For every source in [`Sources`], stream: HTTP body → SHA-256 tee → (kaikki: gunzip →
+//! For every source in [`Sources`] (the small unfiltered ones first, the big filtered dump last,
+//! see [`download_order`]), stream: HTTP body → SHA-256 tee → (kaikki: gunzip →
 //! `kaikki-es-en` filter → gzip) → `<work_dir>/<file>.part` → rename. The unfiltered dump is
 //! never written to disk. Then write `<work_dir>/manifest.toml` (provenance, read by the
 //! importer), run [`importer::import`] with `out = staging`, check the new DB (it opens, and
@@ -29,7 +30,7 @@
 //! - Nothing is renamed into place unsynced: the importer fsyncs the staging DB, [`swap_in`]
 //!   fsyncs it again and (on Unix) the directory after the rename.
 //! - Peak memory: download and filter stream in constant memory; the import is the peak
-//!   (SPEC: under 1 GB for the whole process).
+//!   (SPEC: no hard limit; the import's peak RSS is recorded).
 
 mod download;
 mod filter;
@@ -49,10 +50,18 @@ pub use manifest::{FileEntry, Manifest};
 pub const SOURCES_TOML: &str = include_str!("../../../data/sources.toml");
 
 /// Rough numbers for the confirmation dialog (SPEC: "shows the download size and the expected
-/// time"). Download size of all sources together, and the disk space needed during an update
-/// (filtered dump + staging DB + its `.tmp`).
+/// time"). Download size of all sources together (the raw kaikki dump ~2.9 GB, OEWN 11 MB,
+/// Moby 25 MB), and the free disk space an update needs at its peak.
+///
+/// The peak is the VACUUM at the end of the import. On disk by then (measured on the
+/// 2026-10-30 dump, checkpoint 8, final DB 477 MB): the downloads in the work dir (kaikki
+/// filtered 428 MB + OEWN 11 MB + Moby 25 MB = 464 MB), the staging DB `<staging>.tmp` before
+/// the VACUUM (528 MB) and VACUUM's temporary copy (`temp_store = FILE`, about the compacted
+/// size, 477 MB, in the system temp dir, which may be the same volume). That is ~1.5 GB;
+/// 2 GB leaves headroom for a larger dump next month. The live `dict.db` (~477 MB) is already
+/// on disk and is replaced by the swap, so it is not part of the free space needed.
 pub const APPROX_DOWNLOAD_BYTES: u64 = 3_100_000_000;
-pub const APPROX_DISK_NEEDED_BYTES: u64 = 1_500_000_000;
+pub const APPROX_DISK_NEEDED_BYTES: u64 = 2_000_000_000;
 
 /// The parsed `sources.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,7 +106,8 @@ pub struct Progress {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stage {
-    /// Downloading (and filtering, on the fly) source `index` of `count`.
+    /// Downloading (and filtering, on the fly) source number `index` (counting from 0, in
+    /// download order, see [`download_order`]) of `count`.
     Download {
         source_id: String,
         index: usize,
@@ -177,7 +187,10 @@ pub fn build_update(
     let mut bar = Bar::new(&opts.sources);
     let count = opts.sources.sources.len();
     let mut entries = Vec::with_capacity(count);
-    for (index, source) in opts.sources.sources.iter().enumerate() {
+    // `step` is the position in the download order (what the progress reports show);
+    // `index` is the position in `sources.toml` (what the bar's per-source tables use).
+    for (step, index) in download_order(&opts.sources).into_iter().enumerate() {
+        let source = &opts.sources.sources[index];
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
         }
@@ -190,7 +203,7 @@ pub fn build_update(
                 progress(Progress {
                     stage: Stage::Download {
                         source_id: source.id.clone(),
-                        index,
+                        index: step,
                         count,
                         bytes_done: p.bytes_done,
                         bytes_total: p.bytes_total,
@@ -250,6 +263,17 @@ pub fn build_update(
         staging: opts.staging.clone(),
         import_stats,
     })
+}
+
+/// The order in which [`build_update`] downloads, as indices into `sources.sources`: the small
+/// unfiltered sources first, the big filtered dump last, so a failure of a small source (an
+/// unreachable URL, a 404) comes after seconds, not after the hour the dump takes. Stable:
+/// sources of the same kind keep their `sources.toml` order. (`sources.toml` itself keeps its
+/// order: the manifest and `xtask fetch` use it.)
+pub fn download_order(sources: &Sources) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..sources.sources.len()).collect();
+    order.sort_by_key(|&i| sources.sources[i].filter.is_some());
+    order
 }
 
 /// Drops a finished but unwanted staging file (e.g. the user cancelled after the build
@@ -348,8 +372,8 @@ impl Drop for Cleanup {
 }
 
 /// Share of the progress bar for the download stage; the import gets the rest. Measured on an
-/// M4 (checkpoint 7 review): the import of the filtered dump takes ~21 s, while download plus
-/// the streaming filter takes minutes even on a fast line (kaikki.org served ~1 MB/s).
+/// M4 (checkpoint 7 review): the import takes seconds to minutes, while download plus the
+/// streaming filter takes up to an hour (kaikki.org serves ~1 MB/s).
 const DOWNLOAD_SHARE: f32 = 0.9;
 
 /// Computes [`Progress::fraction`]. The download part is weighted by bytes: each source counts
@@ -413,8 +437,10 @@ impl Bar {
         use importer::Phase;
         // Rows/elements have no known total: approach the end of the phase asymptotically.
         let creep = |n: u64, scale: f64| (1.0 - (-(n as f64) / scale).exp()) as f32;
-        // Shares from a real import (M4, 21 s): WordNet 0.4 s, reading 11.5 s, resolving
-        // 3.4 s, writing 3.6 s (3.4M rows), full-text 0.9 s, ANALYZE 0.4 s, VACUUM 1 s.
+        // Shares of the checkpoint 7 import (M4, 21 s: WordNet 0.4 s, reading 11.5 s, resolving
+        // 3.4 s, writing 3.6 s, full-text 0.9 s, ANALYZE 0.4 s, VACUUM 1 s). Checkpoint 8 reads
+        // WordNet and Moby in the first phase and writes more rows, so the real shares differ;
+        // the bar only has to be monotonic and end at 1.0, and this part is under 10 % of it.
         let phase = match p.phase {
             Phase::Wordnet => 0.02 * creep(p.lines_read, 1e6),
             Phase::Reading => {
@@ -578,8 +604,33 @@ mod tests {
     }
 
     #[test]
+    fn small_unfiltered_sources_download_first() {
+        let sources = Sources::embedded();
+        let order = download_order(&sources);
+        let ids: Vec<&str> = order
+            .iter()
+            .map(|&i| sources.sources[i].id.as_str())
+            .collect();
+        assert_eq!(ids, ["oewn", "moby", "kaikki-raw"]);
+
+        // Stable, and any number of sources: unfiltered keep their relative order.
+        let mut s = sources.clone();
+        let mut extra = s.sources[1].clone();
+        extra.id = "extra".into();
+        s.sources.insert(0, extra);
+        let ids: Vec<&str> = download_order(&s)
+            .iter()
+            .map(|&i| s.sources[i].id.as_str())
+            .collect();
+        assert_eq!(ids, ["extra", "oewn", "moby", "kaikki-raw"]);
+    }
+
+    #[test]
     fn bar_is_weighted_by_bytes_and_monotonic() {
-        let mut bar = Bar::new(&Sources::embedded());
+        // Two sources: one big (filtered) and one small.
+        let mut sources = Sources::embedded();
+        sources.sources.truncate(2);
+        let mut bar = Bar::new(&sources);
         assert_eq!(bar.download(0, &dl(0, Some(900))), 0.0);
         // Content-Length known for the big one; the small one is still a guess.
         let half = bar.download(0, &dl(450, Some(900)));

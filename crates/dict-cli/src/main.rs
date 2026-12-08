@@ -3,7 +3,8 @@
 //! - `dict-cli query --dir es-en|en-es|syn <q>`: ranked hits, EN→ES reverse hits, then the
 //!   top entry in full (the first hit, else the first reverse hit, as in the app).
 //! - `dict-cli complete --dir … <prefix>`: autocomplete suggestions.
-//! - `dict-cli entry <id>`: one entry in full.
+//! - `dict-cli entry <id>`: one entry in full. Entries print every relation tier ("Synonyms",
+//!   "More specific", ...) of every meaning group, untruncated, in every direction.
 //! - `dict-cli fulltext --dir … <q>`: gloss search.
 //! - `dict-cli info`: schema version, sources, stats. `dict-cli plans`: query plans.
 //!
@@ -18,7 +19,8 @@ use std::process::ExitCode;
 use anyhow::Context as _;
 use clap::{Parser, Subcommand};
 use dict_core::{
-    Completion, Dict, Direction, Entry, EntryId, EntrySummary, Hit, LookupResult, ReverseHit, Tier,
+    Completion, Dict, Direction, Entry, EntryId, EntrySummary, GroupAnchor, Hit, LookupResult,
+    RelationGroup, ReverseHit, Tier,
 };
 use serde_json::{Value, json};
 
@@ -298,7 +300,6 @@ fn completion_json(c: &Completion) -> Value {
 
 fn entry_json(e: &Entry) -> Value {
     let tr = |t: &dict_core::Translation| json!({"term": t.term, "lang": t.lang.as_str(), "tags": t.tags, "label": t.label});
-    let rel = |r: &dict_core::Relation| json!({"term": r.term, "label": r.label, "source": r.source.as_str()});
     json!({
         "entry": summary_json(&e.summary),
         "ipa": e.ipa,
@@ -309,19 +310,48 @@ fn entry_json(e: &Entry) -> Value {
             "examples": s.examples.iter().map(|x| json!({"text": x.text, "translation": x.translation})).collect::<Vec<_>>(),
             "translations": s.translations.iter().map(tr).collect::<Vec<_>>(),
             "gloss_terms": s.gloss_terms,
-            "synonyms": s.synonyms.iter().map(rel).collect::<Vec<_>>(),
-            "antonyms": s.antonyms.iter().map(rel).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
         "unmatched_translations": e.unmatched_translations.iter().map(|g| json!({
             "label": g.label, "translations": g.translations.iter().map(tr).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
-        "relation_groups": e.relation_groups.iter().map(|g| json!({
-            "source": g.source.as_str(), "label": g.label, "synonyms": g.synonyms, "antonyms": g.antonyms,
-        })).collect::<Vec<_>>(),
+        "relation_groups": e.relation_groups.iter().map(relation_group_json).collect::<Vec<_>>(),
         "inflections": e.inflections.iter().map(|i| json!({
             "tags": i.tags, "label": i.label, "forms": i.forms,
         })).collect::<Vec<_>>(),
     })
+}
+
+/// A meaning group, every tier: `{"anchor": "sense" | "wikt" | "wordnet" | "moby",
+/// "sense": n (sense groups), "title", "label", "tiers": [{"tier": kind, "heading", "terms":
+/// [{"term", "kind", "source", "offensive"?}]}]}`. The heading is "Close in meaning" for a
+/// Synonyms tier of only attached Moby terms.
+fn relation_group_json(g: &RelationGroup) -> Value {
+    let (anchor, sense) = match g.anchor {
+        GroupAnchor::Sense(n) => ("sense", Some(n)),
+        GroupAnchor::Wiktionary => ("wikt", None),
+        GroupAnchor::WordNet => ("wordnet", None),
+        GroupAnchor::MobyUnattached => ("moby", None),
+    };
+    json!({
+        "anchor": anchor,
+        "sense": sense,
+        "title": g.title(),
+        "label": g.label,
+        "tiers": g.tiers.iter().map(|t| json!({
+            "tier": t.kind.as_str(),
+            "heading": g.tier_heading(t),
+            "terms": t.terms.iter().map(relation_term_json).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// `{"term", "kind", "source"}`, plus `"offensive": true` for an offensive term.
+fn relation_term_json(r: &dict_core::RelatedTerm) -> Value {
+    let mut v = json!({"term": r.term, "kind": r.kind.as_str(), "source": r.source.as_str()});
+    if r.offensive {
+        v["offensive"] = Value::Bool(true);
+    }
+    v
 }
 
 #[cfg(test)]

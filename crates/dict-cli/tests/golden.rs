@@ -11,7 +11,10 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use dict_core::{Dict, Direction, Error, LookupResult, RelationSource, Tier};
+use dict_core::{
+    Dict, Direction, Error, GroupAnchor, LookupResult, RelationGroup, RelationKind, RelationView,
+    Tier,
+};
 use fixtures::kaikki::{fixture_lines, write_jsonl_gz};
 use fixtures::wordnet::{oewn_corpus, write_xml_gz};
 use importer::{ImportOptions, import};
@@ -52,6 +55,60 @@ fn db_path() -> &'static Path {
 
 fn dict() -> Dict {
     Dict::open(db_path()).unwrap()
+}
+
+/// A thesaurus for the fixture corpus: `happy` (adjective) and `dog` (noun), both in OEWN and
+/// kaikki. Terms attached to a synset need a score of at least 2 (SPEC "Synonyms view"):
+/// `jolly` and `gleeful` are in the Moby lists of two neighbours of `happy` (`glad`,
+/// `felicitous`), so they attach to its first synset; `cheery`, `blissful` and `sunny` score
+/// 0 or 1 and are unattached. For `dog`, `hound` and `mutt` are in the lists of `canine` and
+/// `canid` (hypernym members) and attach to the dog synset.
+fn moby_text() -> String {
+    use fixtures::moby::line;
+    [
+        line(
+            "happy",
+            &["jolly", "gleeful", "cheery", "blissful", "sunny"],
+        ),
+        line("glad", &["happy", "jolly", "gleeful", "cheery"]),
+        line("felicitous", &["happy", "jolly", "gleeful"]),
+        line("dog", &["hound", "mutt", "cur", "zzzunknown"]),
+        line("canine", &["dog", "hound", "mutt"]),
+        line("canid", &["dog", "hound", "mutt"]),
+    ]
+    .concat()
+}
+
+/// The fixture DB imported with a Moby file as well, once per test binary.
+fn moby_db_path() -> &'static Path {
+    static DB: OnceLock<PathBuf> = OnceLock::new();
+    DB.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("dict-cli-golden-moby");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_jsonl_gz(
+            fixture_lines(None),
+            &dir.join(source_file(importer::sources::KAIKKI_ID)),
+        )
+        .unwrap();
+        write_xml_gz(
+            &oewn_corpus(),
+            &dir.join(source_file(importer::sources::OEWN_ID)),
+        )
+        .unwrap();
+        fixtures::moby::write_moby(
+            &moby_text(),
+            &dir.join(source_file(importer::sources::MOBY_ID)),
+        )
+        .unwrap();
+        let o = ImportOptions {
+            data_dir: dir.clone(),
+            out: dir.join("dict.db"),
+            built_at: None,
+        };
+        import(&o, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        o.out
+    })
 }
 
 /// A temp directory removed on drop.
@@ -261,8 +318,14 @@ fn reverse_hits_ranked_by_sense_count() {
     assert_eq!(rev, ["ser (verb)"]);
 }
 
-/// `(source, label, synonyms, antonyms)` of a relation group.
-type Group<'a> = (RelationSource, Option<&'a str>, Vec<&'a str>, Vec<&'a str>);
+/// `(anchor, label, synonyms, antonyms)` of a relation group in the Basic view.
+type Group<'a> = (GroupAnchor, Option<&'a str>, Vec<&'a str>, Vec<&'a str>);
+
+fn tier_terms(g: &RelationGroup, kind: RelationKind) -> Vec<&str> {
+    g.tier(kind)
+        .map(|t| t.terms.iter().map(|r| r.term.as_str()).collect())
+        .unwrap_or_default()
+}
 
 #[test]
 fn synonyms_happy() {
@@ -270,13 +333,20 @@ fn synonyms_happy() {
     let r = d.lookup("happy", Direction::Synonyms).unwrap();
     assert_eq!(hits(&r), ["exact happy (adj)"]);
     let e = d.entry(r.hits[0].entry.id).unwrap();
-    let s1: Vec<(&str, &str)> = e.senses[0]
-        .synonyms
+    // The ES/EN directions' view: synonyms and antonyms from Wiktionary and WordNet only, so
+    // this holds whatever other kinds and sources the importer adds.
+    let basic = e.relation_groups_in(RelationView::Basic);
+    let s1 = &basic[0];
+    assert_eq!(s1.anchor, GroupAnchor::Sense(1));
+    let sources: Vec<(&str, &str)> = s1
+        .tier(RelationKind::Synonym)
+        .unwrap()
+        .terms
         .iter()
         .map(|r| (r.term.as_str(), r.source.as_str()))
         .collect();
     assert_eq!(
-        s1,
+        sources,
         [
             ("cheerful", "wikt"),
             ("content", "wikt"),
@@ -284,15 +354,15 @@ fn synonyms_happy() {
             ("merry", "wikt")
         ]
     );
-    let groups: Vec<Group<'_>> = e
-        .relation_groups
+    let groups: Vec<Group<'_>> = basic
         .iter()
+        .filter(|g| !matches!(g.anchor, GroupAnchor::Sense(_)))
         .map(|g| {
             (
-                g.source,
+                g.anchor,
                 g.label.as_deref(),
-                g.synonyms.iter().map(String::as_str).collect(),
-                g.antonyms.iter().map(String::as_str).collect(),
+                tier_terms(g, RelationKind::Synonym),
+                tier_terms(g, RelationKind::Antonym),
             )
         })
         .collect();
@@ -300,30 +370,49 @@ fn synonyms_happy() {
         groups,
         [
             (
-                RelationSource::Wiktionary,
+                GroupAnchor::Wiktionary,
                 None,
                 vec!["joyful"],
                 vec!["dejected"]
             ),
-            (
-                RelationSource::Oewn,
-                Some("enjoying or showing or marked by joy or pleasure"),
-                vec!["glad"],
-                vec!["unhappy"]
-            ),
-            (
-                RelationSource::Oewn,
-                Some("marked by good fortune"),
-                vec!["felicitous"],
-                vec![]
-            ),
-            (
-                RelationSource::Oewn,
-                Some("well expressed and to the point"),
-                vec!["well-chosen"],
-                vec![]
-            ),
+            // The WordNet synsets have no `syn`/`ant` rows left: `glad` and `unhappy` are
+            // listed under senses 3 and 1, `felicitous` and `well-chosen` as `similar` of the
+            // first synset (SPEC "Deduplication"), which the Basic view does not show.
         ]
+    );
+    let full: Vec<(GroupAnchor, Option<&str>, Vec<&str>)> = e
+        .relation_groups
+        .iter()
+        .filter(|g| g.anchor == GroupAnchor::WordNet)
+        .map(|g| {
+            (
+                g.anchor,
+                g.label.as_deref(),
+                tier_terms(g, RelationKind::Similar),
+            )
+        })
+        .collect();
+    assert_eq!(
+        full,
+        [(
+            GroupAnchor::WordNet,
+            Some("enjoying or showing or marked by joy or pleasure"),
+            vec!["felicitous", "well-chosen"]
+        )]
+    );
+    // The Synonyms view has at least as much, in the same group order.
+    let full: Vec<(GroupAnchor, Option<&str>)> = e
+        .relation_groups
+        .iter()
+        .map(|g| (g.anchor, g.label.as_deref()))
+        .collect();
+    let want: Vec<(GroupAnchor, Option<&str>)> = basic
+        .iter()
+        .map(|g| (g.anchor, g.label.as_deref()))
+        .collect();
+    assert!(
+        want.iter().all(|w| full.contains(w)),
+        "{full:?} lacks some of {want:?}"
     );
 }
 
@@ -635,36 +724,51 @@ fn entry_view_en_plain_text() {
     let d = dict();
     let r = d.lookup("happy", Direction::Synonyms).unwrap();
     let e = d.entry(r.hits[0].entry.id).unwrap();
-    assert_eq!(
-        e.to_plain_text(),
+    // Fragments in order: robust to tiers and terms the importer adds (new kinds, Moby).
+    let text = e.to_plain_text();
+    let fragments = [
         "happy (adj)  /ˈhæpi/\n\
          1. Feeling or showing pleasure and contentment.\n   \
          · She gave a happy laugh.\n   \
          es: feliz, alegre, contento\n   \
-         syn: cheerful [wikt], content [wikt], blithe [wikt], merry [wikt]\n   \
-         ant: unhappy [wikt], glum [wikt]\n\
+         Synonyms: cheerful, content, blithe, merry",
+        "\n   Antonyms: unhappy, glum\n\
          2. Having good fortune; lucky or favoured by chance.\n   \
          es: afortunado\n   \
-         syn: fortunate [wikt], lucky [wikt]\n   \
-         ant: unlucky [wikt]\n\
+         Synonyms: fortunate, lucky",
+        "\n   Antonyms: unlucky\n\
          3. Pleased and willing to help or to agree.\n   \
          es: dispuesto\n   \
-         syn: glad [wikt], keen [wikt]\n\
-         4. Well chosen and fitting.\n\
-         Synonyms and antonyms:\n  \
-         [Wiktionary]\n    \
-         syn: joyful\n    \
-         ant: dejected\n  \
-         [WordNet] enjoying or showing or marked by joy or pleasure:\n    \
-         syn: glad\n    \
-         ant: unhappy\n  \
-         [WordNet] marked by good fortune:\n    \
-         syn: felicitous\n  \
-         [WordNet] well expressed and to the point:\n    \
-         syn: well-chosen\n\
-         Forms:\n  \
+         Synonyms: glad, keen",
+        "\n4. Well chosen and fitting.\n",
+        "Synonyms and related words:\n",
+        "\nForms:\n  \
          comparative: happier\n  \
-         superlative: happiest\n"
+         superlative: happiest\n",
+    ];
+    let mut rest = text.as_str();
+    for f in fragments {
+        let at = rest
+            .find(f)
+            .unwrap_or_else(|| panic!("{f:?} not found in order in:\n{text}"));
+        rest = &rest[at + f.len()..];
+    }
+    assert!(rest.is_empty(), "{text}");
+    // The two groups below the senses; the importer decides their order (SPEC "Row order"), so
+    // each is checked on its own.
+    assert!(
+        text.contains("  [Wiktionary]:\n    Synonyms: joyful\n    Antonyms: dejected\n"),
+        "{text}"
+    );
+    // The first synset's `glad` and `unhappy` are already listed under senses 3 and 1, so only
+    // its `similar` rows remain (the Synonyms tier); they take `felicitous` and `well-chosen`,
+    // which leaves the other two synsets empty (SPEC "Deduplication").
+    assert!(
+        text.contains(
+            "  [WordNet] enjoying or showing or marked by joy or pleasure:\n    \
+             Synonyms: felicitous, well-chosen\n"
+        ),
+        "{text}"
     );
     // Translations not matched to a sense get their own section.
     let r = d.lookup("house", Direction::EnEs).unwrap();
@@ -689,7 +793,15 @@ fn meta_has_sources_and_stats() {
     let d = dict();
     assert_eq!(d.meta().schema_version, dict_core::SCHEMA_VERSION);
     let ids: Vec<String> = d.meta().sources().into_iter().map(|s| s.id).collect();
-    assert_eq!(ids, ["kaikki-raw", "oewn"]);
+    // The fixture import runs without the optional Moby file: recorded as missing.
+    assert_eq!(ids, ["kaikki-raw", "moby", "oewn"]);
+    let moby = d
+        .meta()
+        .sources()
+        .into_iter()
+        .find(|s| s.id == "moby")
+        .unwrap();
+    assert_eq!(moby.get("status"), Some("missing"));
     assert!(d.meta().stat("entries").unwrap() > 0);
 }
 
@@ -749,6 +861,268 @@ fn open_creates_no_side_files() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// With a Moby Thesaurus file
+// ---------------------------------------------------------------------------------------------
+//
+// The importer decides the order of rows (SPEC "Row order"), so these tests assert grouping and
+// membership, not positions within a tier. Exact order is covered by hand-built DBs in
+// `dict-core`.
+
+fn moby_dict() -> Dict {
+    Dict::open(moby_db_path()).unwrap()
+}
+
+fn entry_of(d: &Dict, word: &str, pos: &str) -> dict_core::Entry {
+    let r = d.lookup(word, Direction::Synonyms).unwrap();
+    let h = r
+        .hits
+        .iter()
+        .find(|h| h.entry.word == word && h.entry.pos == pos)
+        .unwrap_or_else(|| panic!("{word} ({pos}) not found"));
+    d.entry(h.entry.id).unwrap()
+}
+
+/// `(term, source)` of a tier, sorted.
+fn tier_set(g: &RelationGroup, kind: RelationKind) -> Vec<(&str, &str)> {
+    let mut v: Vec<(&str, &str)> = g
+        .tier(kind)
+        .map(|t| {
+            t.terms
+                .iter()
+                .map(|r| (r.term.as_str(), r.source.as_str()))
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort_unstable();
+    v
+}
+
+const HAPPY_DEF: &str = "enjoying or showing or marked by joy or pleasure";
+const DOG_DEF: &str = "a domesticated carnivorous mammal kept as a pet or for work";
+
+#[test]
+fn moby_meta_is_recorded() {
+    let d = moby_dict();
+    let moby = d
+        .meta()
+        .sources()
+        .into_iter()
+        .find(|s| s.id == "moby")
+        .unwrap();
+    assert_ne!(moby.get("status"), Some("missing"));
+}
+
+#[test]
+fn moby_attached_terms_join_their_wordnet_group() {
+    let e = entry_of(&moby_dict(), "happy", "adj");
+    let wn = e
+        .relation_groups
+        .iter()
+        .find(|g| g.anchor == GroupAnchor::WordNet && g.label.as_deref() == Some(HAPPY_DEF))
+        .expect("the first synset's group");
+    // WordNet `similar` terms and attached Moby terms share the Synonyms tier; the WordNet
+    // terms make it "Synonyms", not "Close in meaning".
+    assert_eq!(
+        tier_set(wn, RelationKind::Synonym),
+        [
+            ("felicitous", "oewn"),
+            ("gleeful", "moby"),
+            ("jolly", "moby"),
+            ("well-chosen", "oewn")
+        ]
+    );
+    let heading = wn.tier_heading(wn.tier(RelationKind::Synonym).unwrap());
+    assert_eq!(heading, "Synonyms");
+    assert_eq!(wn.title(), format!("[WordNet] {HAPPY_DEF}"));
+    // Terms attached to a synset are in no other group.
+    for g in &e.relation_groups {
+        if g.anchor != GroupAnchor::WordNet {
+            let moby: Vec<&str> = g
+                .tiers
+                .iter()
+                .flat_map(|t| &t.terms)
+                .filter(|r| r.source == dict_core::RelationSource::Moby)
+                .map(|r| r.term.as_str())
+                .collect();
+            assert!(
+                g.anchor == GroupAnchor::MobyUnattached || moby.is_empty(),
+                "{:?}: {moby:?}",
+                g.title()
+            );
+        }
+    }
+}
+
+#[test]
+fn moby_unattached_terms_form_the_last_group() {
+    let e = entry_of(&moby_dict(), "happy", "adj");
+    let last = e.relation_groups.last().unwrap();
+    assert_eq!(last.anchor, GroupAnchor::MobyUnattached);
+    assert_eq!(last.title(), dict_core::MOBY_UNATTACHED_TITLE);
+    assert_eq!(last.label, None);
+    assert_eq!(
+        tier_set(last, RelationKind::Synonym),
+        [("blissful", "moby"), ("cheery", "moby"), ("sunny", "moby")]
+    );
+    // Its tier keeps "Synonyms" under the group's own title.
+    assert_eq!(last.tier_heading(&last.tiers[0]), "Synonyms");
+    // Exactly one unattached group, and it is the only one.
+    let n = e
+        .relation_groups
+        .iter()
+        .filter(|g| g.anchor == GroupAnchor::MobyUnattached)
+        .count();
+    assert_eq!(n, 1);
+    let text = e.to_plain_text();
+    assert!(
+        text.contains("  More from Moby Thesaurus (all senses):\n    Synonyms: "),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "[WordNet] enjoying or showing or marked by joy or pleasure:\n    Synonyms: "
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn moby_is_not_in_the_basic_view() {
+    let e = entry_of(&moby_dict(), "happy", "adj");
+    let basic = e.relation_groups_in(RelationView::Basic);
+    assert!(
+        basic
+            .iter()
+            .all(|g| g.anchor != GroupAnchor::MobyUnattached)
+    );
+    assert!(
+        basic
+            .iter()
+            .flat_map(|g| &g.tiers)
+            .flat_map(|t| &t.terms)
+            .all(|r| r.source != dict_core::RelationSource::Moby)
+    );
+    // The same Basic groups as in the DB without Moby (Moby changes nothing in these views;
+    // the group order may differ, since it depends on how rich a group is).
+    let mut plain = entry_of(&dict(), "happy", "adj").relation_groups_in(RelationView::Basic);
+    let mut basic = basic;
+    plain.sort_by_key(RelationGroup::title);
+    basic.sort_by_key(RelationGroup::title);
+    assert_eq!(basic, plain);
+}
+
+#[test]
+fn moby_dog_has_more_tiers_and_unattached_terms() {
+    let e = entry_of(&moby_dict(), "dog", "noun");
+    let wn = e
+        .relation_groups
+        .iter()
+        .find(|g| g.label.as_deref() == Some(DOG_DEF))
+        .expect("the dog synset's group");
+    assert_eq!(wn.anchor, GroupAnchor::WordNet);
+    // Wiktionary and WordNet synonyms plus the attached `mutt`: a mixed tier, "Synonyms".
+    let syn = tier_set(wn, RelationKind::Synonym);
+    assert!(syn.contains(&("mutt", "moby")), "{syn:?}");
+    assert!(syn.contains(&("domestic dog", "oewn")), "{syn:?}");
+    // `hound` is a Wiktionary synonym of sense 2: it stays there, not duplicated.
+    assert!(!syn.iter().any(|(t, _)| *t == "hound"), "{syn:?}");
+    assert_eq!(
+        wn.tier_heading(wn.tier(RelationKind::Synonym).unwrap()),
+        "Synonyms"
+    );
+    // The hypernym is a "More general" tier.
+    let general = tier_set(wn, RelationKind::Broader);
+    assert_eq!(general, [("canid", "oewn"), ("canine", "oewn")]);
+    assert_eq!(
+        wn.tier_heading(wn.tier(RelationKind::Broader).unwrap()),
+        "More general"
+    );
+    // Unattached: `cur`, and a term that is no word of the dictionary.
+    let last = e.relation_groups.last().unwrap();
+    assert_eq!(last.anchor, GroupAnchor::MobyUnattached);
+    assert_eq!(
+        tier_set(last, RelationKind::Synonym),
+        [("cur", "moby"), ("zzzunknown", "moby")]
+    );
+}
+
+#[test]
+fn cli_json_shows_the_anchors_headings_and_no_offensive_flags() {
+    let db = moby_db_path().to_str().unwrap();
+    let out = cli(&["--json", "--db", db, "query", "--dir", "syn", "happy"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let groups = v["entry"]["relation_groups"].as_array().unwrap();
+    let anchors: Vec<&str> = groups
+        .iter()
+        .map(|g| g["anchor"].as_str().unwrap())
+        .collect();
+    for a in ["sense", "wikt", "wordnet", "moby"] {
+        assert!(anchors.contains(&a), "{anchors:?}");
+    }
+    assert_eq!(anchors.last(), Some(&"moby"));
+    let moby = groups.last().unwrap();
+    assert_eq!(moby["title"], "More from Moby Thesaurus (all senses)");
+    assert_eq!(moby["label"], serde_json::Value::Null);
+    assert_eq!(moby["tiers"][0]["tier"], "syn");
+    assert_eq!(moby["tiers"][0]["heading"], "Synonyms");
+    let t = &moby["tiers"][0]["terms"][0];
+    assert_eq!(t["source"], "moby");
+    assert_eq!(t["kind"], "syn");
+    let wn = groups
+        .iter()
+        .find(|g| g["anchor"] == "wordnet")
+        .expect("a WordNet group");
+    assert_eq!(wn["title"], format!("[WordNet] {HAPPY_DEF}"));
+    assert_eq!(wn["tiers"][0]["heading"], "Synonyms");
+    // Every heading is one of the known tier names; terms carry `offensive` only when set.
+    let known = [
+        "Synonyms",
+        "Close in meaning",
+        "More specific",
+        "Same kind",
+        "More general",
+        "Related",
+        "Antonyms",
+    ];
+    for g in groups {
+        for t in g["tiers"].as_array().unwrap() {
+            assert!(known.contains(&t["heading"].as_str().unwrap()), "{t}");
+            for term in t["terms"].as_array().unwrap() {
+                assert!(term.get("offensive").is_none(), "{term}");
+            }
+        }
+    }
+    // Dog: a "More general" tier in the JSON too.
+    let out = cli(&["--json", "--db", db, "query", "--dir", "syn", "dog"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let headings: Vec<&str> = v["entry"]["relation_groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|g| g["tiers"].as_array().unwrap())
+        .map(|t| t["heading"].as_str().unwrap())
+        .collect();
+    assert!(headings.contains(&"More general"), "{headings:?}");
+}
+
+#[test]
+fn cli_text_lists_the_moby_group() {
+    let db = moby_db_path().to_str().unwrap();
+    let out = cli(&["--db", db, "query", "--dir", "syn", "happy"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("\n  More from Moby Thesaurus (all senses):\n    Synonyms: "),
+        "{text}"
+    );
+    for w in ["jolly", "gleeful", "cheery", "blissful", "sunny"] {
+        assert!(text.contains(w), "{w} missing in:\n{text}");
+    }
+    assert!(!text.contains("(offensive)"));
+}
+
+// ---------------------------------------------------------------------------------------------
 // The binary
 // ---------------------------------------------------------------------------------------------
 
@@ -802,6 +1176,23 @@ fn cli_json_and_other_commands() {
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["hits"][0]["tier"], "folded");
     assert_eq!(v["entry"]["entry"]["word"], "canción");
+    // Synonyms: meaning groups of tiers, in text and JSON.
+    let out = cli(&["--db", db, "query", "--dir", "syn", "happy"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("\n   Synonyms: cheerful, content, blithe, merry"),
+        "{text}"
+    );
+    assert!(text.contains("\nSynonyms and related words:\n"), "{text}");
+    let out = cli(&["--json", "--db", db, "query", "--dir", "syn", "happy"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let g = &v["entry"]["relation_groups"][0];
+    assert_eq!(g["anchor"], "sense");
+    assert_eq!(g["sense"], 1);
+    assert_eq!(g["tiers"][0]["heading"], "Synonyms");
+    assert_eq!(g["tiers"][0]["terms"][0]["term"], "cheerful");
+    assert_eq!(g["tiers"][0]["terms"][0]["source"], "wikt");
     let out = cli(&["--db", db, "complete", "--dir", "en-es", "hap"]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "happy\nhappiness\n");

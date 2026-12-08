@@ -18,6 +18,9 @@ pub const KAIKKI_ID: &str = "kaikki-raw";
 /// Id of the Open English WordNet source in `sources.toml`.
 pub const OEWN_ID: &str = "oewn";
 
+/// Id of the Moby Thesaurus source in `sources.toml`.
+pub const MOBY_ID: &str = "moby";
+
 /// The `sources.toml` fields copied into `meta` as `source.<id>.<field>`.
 const SOURCE_FIELDS: [&str; 5] = ["name", "url", "license", "homepage", "attribution"];
 

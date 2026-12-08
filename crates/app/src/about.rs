@@ -210,6 +210,9 @@ impl AboutModel {
         let has_wiktionary = source_infos.iter().any(is_wiktionary);
         let sources = source_infos
             .into_iter()
+            // An optional source the import ran without (`status = missing`) contributed
+            // nothing, so it needs no attribution.
+            .filter(|s| s.get("status") != Some("missing"))
             .map(|s| {
                 let mut rows = Vec::new();
                 let mut push = |label, v: Option<&str>| {
@@ -241,7 +244,8 @@ impl AboutModel {
             ("Senses", "senses"),
             ("Examples", "examples"),
             ("Translations", "translations"),
-            ("Synonyms & antonyms", "relations"),
+            // Every relation kind (synonyms, antonyms, broader/narrower, related...), all sources.
+            ("Related words", "relations"),
             ("Inflected forms", "forms"),
         ] {
             if let Some(n) = meta.stat(stat) {
@@ -533,6 +537,110 @@ mod tests {
             "{m:?}"
         );
         assert!(m.has_wiktionary, "{m:?}");
+    }
+
+    /// The fixture DB, optionally with a Moby file next to the other dumps.
+    fn dict_with_moby(name: &str, moby: Option<&str>) -> (crate::test_db::TempDir, Dict) {
+        let dir = crate::test_db::TempDir::new(name);
+        let file = |id| dir.0.join(importer::sources::source(id).file);
+        fixtures::kaikki::write_jsonl_gz(
+            fixtures::kaikki::fixture_lines(None),
+            &file(importer::sources::KAIKKI_ID),
+        )
+        .unwrap();
+        fixtures::wordnet::write_xml_gz(
+            &fixtures::wordnet::oewn_corpus(),
+            &file(importer::sources::OEWN_ID),
+        )
+        .unwrap();
+        if let Some(text) = moby {
+            std::fs::write(file("moby"), text).unwrap();
+        }
+        let o = importer::ImportOptions {
+            data_dir: dir.0.clone(),
+            out: dir.0.join("dict.db"),
+            built_at: None,
+        };
+        importer::import(&o, &mut |_| {}, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        let d = Dict::open(&o.out).unwrap();
+        (dir, d)
+    }
+
+    fn row<'a>(s: &'a SourceView, label: &str) -> Option<&'a str> {
+        s.rows
+            .iter()
+            .find(|(l, _)| *l == label)
+            .map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn a_missing_source_is_hidden_and_a_present_moby_is_shown() {
+        // No Moby file: the importer records `source.moby.status = missing`; no attribution.
+        let (_d, without) = dict_with_moby("about-no-moby", None);
+        assert_eq!(without.meta().get("source.moby.status"), Some("missing"));
+        let m_without = AboutModel::build(&without);
+        assert!(
+            m_without.sources.iter().all(|s| !s.title.contains("Moby")),
+            "{:?}",
+            m_without.sources
+        );
+        assert!(
+            m_without
+                .sources
+                .iter()
+                .any(|s| s.title.contains("WordNet"))
+        );
+        assert!(m_without.has_wiktionary);
+
+        // With the file: name, license, attribution and homepage of the source.
+        let text = fixtures::moby::line("dog", &["canine", "hound"]);
+        let (_d2, with) = dict_with_moby("about-moby", Some(&text));
+        let m = AboutModel::build(&with);
+        let moby = m
+            .sources
+            .iter()
+            .find(|s| s.title.contains("Moby"))
+            .unwrap_or_else(|| panic!("no Moby source: {:?}", m.sources));
+        assert_eq!(moby.title, "Moby Thesaurus II");
+        assert_eq!(row(moby, "License"), Some("Public domain"));
+        assert!(row(moby, "Attribution").is_some_and(|a| a.contains("Grady Ward")));
+        assert!(row(moby, "Homepage").is_some_and(|h| h.contains("gutenberg.org")));
+        // One source more than without it.
+        assert_eq!(m.sources.len(), m_without.sources.len() + 1);
+        assert!(m.sources.iter().all(|s| !s.rows.is_empty()));
+    }
+
+    #[test]
+    fn db_rows_label_the_relations_count_accurately() {
+        let (_d, dict) = crate::test_db::fixture_dict("about-rows");
+        let m = AboutModel::build(&dict);
+        let labels: Vec<&str> = m.db_rows.iter().map(|(l, _)| *l).collect();
+        assert!(labels.contains(&"Related words"), "{labels:?}");
+        assert!(!labels.iter().any(|l| l.contains("Synonyms")), "{labels:?}");
+        // The count is the `relations` row count of the DB, with thousands separators.
+        let n: i64 = dict
+            .connection()
+            .query_row("SELECT count(*) FROM relations", [], |r| r.get(0))
+            .unwrap();
+        let shown = &m
+            .db_rows
+            .iter()
+            .find(|(l, _)| *l == "Related words")
+            .unwrap()
+            .1;
+        assert_eq!(*shown, thousands(n));
+        // The file rows come first; the other counts are there.
+        assert_eq!(labels[0], "File");
+        assert_eq!(labels[1], "Schema version");
+        for l in [
+            "Entries",
+            "Senses",
+            "Examples",
+            "Translations",
+            "Inflected forms",
+        ] {
+            assert!(labels.contains(&l), "{l}: {labels:?}");
+        }
     }
 
     #[test]

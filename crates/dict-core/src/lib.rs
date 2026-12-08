@@ -8,6 +8,8 @@
 //! - [`Dict::complete`]: prefix autocomplete. [`Dict::lookup`]: ranked lookup in tiers
 //!   (exact, folded, inflected form, prefix, full text). [`Dict::fulltext`]: gloss search.
 //! - [`Dict::entry`]: the full entry for the entry view; [`Entry::to_plain_text`] copies it.
+//!   Relations come as meaning groups of tiers ([`RelationGroup`]); [`RelationView`] picks
+//!   what a direction shows; [`RelationGroup::tier_heading`] names a tier ("Close in meaning").
 //! - [`UserDb`]: history and favorites in `user.db`, keyed by [`WordKey`].
 //! - [`describe_tags`] renders grammatical tags as a short English label.
 
@@ -26,8 +28,9 @@ pub mod user;
 
 pub use dict::{Dict, Meta, SourceInfo};
 pub use entry::{
-    Entry, Example, Inflection, Relation, RelationGroup, RelationSource, Sense, Translation,
-    TranslationGroup,
+    CLOSE_IN_MEANING, Entry, Example, GroupAnchor, Inflection, MOBY_UNATTACHED_TITLE,
+    OFFENSIVE_TAG, REL_FLAG_OFFENSIVE, RelatedTerm, RelationGroup, RelationKind, RelationSource,
+    RelationTier, RelationView, Sense, Translation, TranslationGroup,
 };
 pub use error::Error;
 pub use fold::{fold, reverse_key, reverse_term};

@@ -474,6 +474,7 @@ fn source_name(id: &str) -> &str {
     match id {
         "kaikki-raw" => "Wiktionary data",
         "oewn" => "WordNet",
+        "moby" => "Moby Thesaurus",
         other => other,
     }
 }
@@ -513,7 +514,7 @@ pub fn stage_text(stage: &Stage) -> String {
         }
         Stage::Import(p) => {
             let what = match p.phase {
-                Phase::Wordnet => "reading WordNet…".to_owned(),
+                Phase::Wordnet => "reading WordNet and Moby Thesaurus…".to_owned(),
                 Phase::Reading if p.bytes_total > 0 => format!(
                     "reading Wiktionary data ({} %)…",
                     (p.bytes_read.min(p.bytes_total) * 100 / p.bytes_total)
@@ -666,7 +667,7 @@ pub fn confirm_dialog(ctx: &egui::Context, allowed: Result<(), &str>) -> Option<
                     bytes_text(updater::APPROX_DISK_NEEDED_BYTES),
                 ));
                 ui.label(format!(
-                    "The download takes {}; building the dictionary then takes under a minute.",
+                    "The download takes {}; building the dictionary then takes a minute or two.",
                     time_range_text(updater::APPROX_DOWNLOAD_BYTES)
                 ));
                 ui.add_space(4.0);
@@ -838,6 +839,17 @@ mod tests {
             bytes_total: Some(25_000_000),
         };
         assert_eq!(stage_text(&wn), "Downloading WordNet (2 of 2): 12 / 25 MB");
+        let moby = Stage::Download {
+            source_id: "moby".into(),
+            index: 1,
+            count: 3,
+            bytes_done: 12_000_000,
+            bytes_total: Some(25_000_000),
+        };
+        assert_eq!(
+            stage_text(&moby),
+            "Downloading Moby Thesaurus (2 of 3): 12 / 25 MB"
+        );
         let other = Stage::Download {
             source_id: "new-source".into(),
             index: 0,
@@ -867,7 +879,7 @@ mod tests {
             "Building the dictionary: writing rows (1,234,567)…"
         );
         for (phase, text) in [
-            (Phase::Wordnet, "reading WordNet…"),
+            (Phase::Wordnet, "reading WordNet and Moby Thesaurus…"),
             (Phase::Reading, "reading Wiktionary data…"),
             (Phase::Resolving, "linking inflected forms to their lemmas…"),
             (Phase::Writing, "writing rows…"),
@@ -886,6 +898,21 @@ mod tests {
             stage_text(&Stage::Cleanup),
             "Removing the downloaded files…"
         );
+    }
+
+    #[test]
+    fn every_source_has_a_plain_name() {
+        // A new source in sources.toml must not show its raw id in the progress text.
+        for source in updater::Sources::embedded().sources {
+            assert_ne!(source_name(&source.id), source.id, "{}", source.id);
+        }
+        assert_eq!(source_name("moby"), "Moby Thesaurus");
+    }
+
+    #[test]
+    fn dialog_numbers() {
+        assert_eq!(bytes_text(updater::APPROX_DOWNLOAD_BYTES), "3.1 GB");
+        assert_eq!(bytes_text(updater::APPROX_DISK_NEEDED_BYTES), "2.0 GB");
     }
 
     #[test]
@@ -920,7 +947,10 @@ mod tests {
 
     #[test]
     fn hosts_of_the_sources() {
-        assert_eq!(hosts(updater::SOURCES_TOML), ["kaikki.org", "github.com"]);
+        assert_eq!(
+            hosts(updater::SOURCES_TOML),
+            ["kaikki.org", "github.com", "raw.githubusercontent.com"]
+        );
         assert_eq!(
             hosts("url = \"https://a.org:8080/x\"\nurl=\"http://a.org/y\"\nurls = 1\n"),
             ["a.org"]

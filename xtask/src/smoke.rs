@@ -3,11 +3,12 @@
 //! `xtask ci`, because it needs the downloaded dumps.
 //!
 //! 1. Stream `kaikki-es-en.jsonl.gz` and keep every 100th line (never loaded whole).
-//! 2. Copy the OEWN file as is, and write a manifest that matches both files.
+//! 2. Copy the OEWN file and, when present, the Moby Thesaurus file as is, and write a
+//!    manifest that matches the copied files.
 //! 3. `importer::import` into `target/smoke/dict.db`.
 //! 4. Open it with `Dict` and check lookups that survive sampling: both languages have
 //!    entries, headwords picked from the sample itself are found, and an English entry that
-//!    carries WordNet synonyms shows them.
+//!    carries WordNet synonyms shows them (and one with Moby synonyms, when Moby was copied).
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -17,7 +18,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
-use dict_core::{Dict, Direction, Lang, RelationSource};
+use dict_core::{Dict, Direction, Lang, RelationGroup, RelationKind, RelationSource, RelationView};
 use flate2::Compression;
 use flate2::bufread::MultiGzDecoder;
 use flate2::write::GzEncoder;
@@ -25,6 +26,21 @@ use importer::ImportOptions;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use updater::{FileEntry, Manifest};
+
+/// The first row of `sql` mapped by `map`, as `Result<Option<T>>`: `None` only when there is no
+/// row. A SQL error (a renamed column, a missing table) is an error naming `what`, never
+/// "nothing found". (A macro, because xtask has no `rusqlite` dependency to name the types.)
+macro_rules! first_row {
+    ($conn:expr, $sql:expr, $what:expr, $map:expr $(,)?) => {{
+        let res = (|| {
+            let mut stmt = $conn.prepare($sql)?;
+            let mut rows = stmt.query_map([], $map)?;
+            let first = rows.next().transpose();
+            first
+        })();
+        res.with_context(|| format!("querying the sample for {}", $what))
+    }};
+}
 
 /// Headword candidates kept per language. Not every one has to survive the import.
 const MAX_CANDIDATES: usize = 20;
@@ -209,6 +225,9 @@ pub fn run(root: &Path, args: &SmokeArgs) -> Result<()> {
     let oewn = importer::sources::source(importer::sources::OEWN_ID);
     let kaikki_src = raw.join(&kaikki.file);
     let oewn_src = raw.join(&oewn.file);
+    let moby = importer::sources::source(importer::sources::MOBY_ID);
+    // Optional, like in the importer: without it the sample has no Moby rows.
+    let moby_src = Some(raw.join(&moby.file)).filter(|p| p.is_file());
     for p in [&kaikki_src, &oewn_src] {
         if !p.is_file() {
             bail!(
@@ -265,6 +284,11 @@ pub fn run(root: &Path, args: &SmokeArgs) -> Result<()> {
     let oewn_dst = sample_dir.join(&oewn.file);
     fs::copy(&oewn_src, &oewn_dst)
         .with_context(|| format!("copying {} to {}", oewn_src.display(), oewn_dst.display()))?;
+    let moby_dst = sample_dir.join(&moby.file);
+    if let Some(src) = &moby_src {
+        fs::copy(src, &moby_dst)
+            .with_context(|| format!("copying {} to {}", src.display(), moby_dst.display()))?;
+    }
 
     let real = Manifest::load(&raw.join("manifest.toml")).unwrap_or_default();
     let mut manifest = Manifest::default();
@@ -278,6 +302,11 @@ pub fn run(root: &Path, args: &SmokeArgs) -> Result<()> {
     manifest.upsert(manifest_entry(
         &real, &oewn.id, &oewn.file, &oewn_dst, None,
     )?);
+    if moby_src.is_some() {
+        manifest.upsert(manifest_entry(
+            &real, &moby.id, &moby.file, &moby_dst, None,
+        )?);
+    }
     manifest.save(&sample_dir.join("manifest.toml"))?;
 
     eprintln!("==> importing into {}", db_path.display());
@@ -297,7 +326,7 @@ pub fn run(root: &Path, args: &SmokeArgs) -> Result<()> {
 
     eprintln!("==> checking lookups");
     let dict = Dict::open(&db_path).with_context(|| format!("opening {}", db_path.display()))?;
-    let report = check(&dict, &candidates)?;
+    let report = check(&dict, &candidates, moby_src.is_some())?;
     for line in &report {
         eprintln!("    ok: {line}");
     }
@@ -311,7 +340,8 @@ pub fn run(root: &Path, args: &SmokeArgs) -> Result<()> {
 }
 
 /// The lookups, in order; returns one description per passed check.
-fn check(dict: &Dict, candidates: &Candidates) -> Result<Vec<String>> {
+/// `moby`: the Moby file was copied, so some entry must show Moby synonyms.
+fn check(dict: &Dict, candidates: &Candidates, moby: bool) -> Result<Vec<String>> {
     let mut passed = Vec::new();
     let conn = dict.connection();
 
@@ -362,15 +392,14 @@ fn check(dict: &Dict, candidates: &Candidates) -> Result<Vec<String>> {
         ));
     }
 
-    let oewn: Option<(i64, String)> = conn
-        .query_row(
-            "SELECT e.id, e.word FROM relations r JOIN entries e ON e.id = r.entry_id
-             WHERE r.source = 'oewn' AND r.kind = 'syn' AND e.lang = 'en'
-             ORDER BY e.id LIMIT 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .ok();
+    let oewn: Option<(i64, String)> = first_row!(
+        conn,
+        "SELECT e.id, e.word FROM relations r JOIN entries e ON e.id = r.entry_id
+         WHERE r.source = 'oewn' AND r.kind = 'syn' AND e.lang = 'en'
+         ORDER BY e.id LIMIT 1",
+        "WordNet synonyms",
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     let Some((id, word)) = oewn else {
         bail!("no English entry in the sample has WordNet synonyms (is the OEWN file empty?)");
     };
@@ -381,20 +410,86 @@ fn check(dict: &Dict, candidates: &Candidates) -> Result<Vec<String>> {
         .find(|h| h.entry.id.0 == id)
         .with_context(|| format!("Synonyms lookup `{word}` does not find entry {id}"))?;
     let entry = dict.entry(hit.entry.id)?;
-    let from_sense = entry
-        .senses
-        .iter()
-        .flat_map(|s| &s.synonyms)
-        .any(|r| r.source == RelationSource::Oewn);
-    let from_group = entry
-        .relation_groups
-        .iter()
-        .any(|g| g.source == RelationSource::Oewn && !g.synonyms.is_empty());
-    ensure!(
-        from_sense || from_group,
-        "entry `{word}` shows no WordNet synonyms"
-    );
+    let shows = |groups: &[RelationGroup], kind: RelationKind, source: Option<RelationSource>| {
+        groups.iter().filter_map(|g| g.tier(kind)).any(|t| {
+            t.terms
+                .iter()
+                .any(|r| r.kind == kind && source.is_none_or(|s| r.source == s))
+        })
+    };
+    // Both views show them: the ES/EN directions' Basic view keeps OEWN synonyms.
+    for view in [RelationView::Basic, RelationView::Full] {
+        ensure!(
+            shows(
+                &entry.relation_groups_in(view),
+                RelationKind::Synonym,
+                Some(RelationSource::Oewn)
+            ),
+            "entry `{word}` shows no WordNet synonyms in the {view:?} view"
+        );
+    }
     passed.push(format!("Synonyms lookup `{word}` shows WordNet synonyms"));
+
+    // The Synonyms view's other kinds (SPEC "Synonyms view"): OEWN is copied whole, so a
+    // current importer gives sample entries `broader` rows. Checked when the sample has any;
+    // an importer from before checkpoint 8 writes none.
+    // Only "no rows" means "not checked"; a real SQL error fails the smoke test.
+    let extra: Option<(i64, String, String)> = first_row!(
+        conn,
+        "SELECT e.id, e.word, r.kind FROM relations r JOIN entries e ON e.id = r.entry_id
+         WHERE r.kind NOT IN ('syn', 'ant') ORDER BY r.entry_id, r.ord LIMIT 1",
+        "non-synonym relations",
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    match extra {
+        Some((id, word, kind)) => {
+            let kind = RelationKind::from_db(&kind)
+                .with_context(|| format!("unknown relation kind `{kind}` in the sample"))?;
+            let entry = dict.entry(dict_core::EntryId(id))?;
+            ensure!(
+                shows(&entry.relation_groups, kind, None),
+                "entry `{word}` does not show its `{}` relations",
+                kind.as_str()
+            );
+            ensure!(
+                !shows(&entry.relation_groups_in(RelationView::Basic), kind, None),
+                "entry `{word}` shows `{}` relations outside the Synonyms view",
+                kind.as_str()
+            );
+            passed.push(format!(
+                "entry `{word}` shows its {} relations in the Synonyms view only",
+                kind.label()
+            ));
+        }
+        None => passed.push("no relations beyond syn/ant in the sample (not checked)".into()),
+    }
+
+    // Moby keeps its headwords' entries (SPEC keep rule), so a sample with the Moby file has
+    // Moby rows. Checked on the entry with the most senses among those that have any.
+    if moby {
+        let row: Option<(i64, String)> = first_row!(
+            conn,
+            "SELECT e.id, e.word FROM entries e
+             WHERE e.lang = 'en'
+               AND EXISTS (SELECT 1 FROM relations r WHERE r.entry_id = e.id AND r.source = 'moby')
+             ORDER BY e.n_senses DESC, e.id LIMIT 1",
+            "Moby Thesaurus rows",
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let Some((id, word)) = row else {
+            bail!("no English entry in the sample has Moby Thesaurus rows");
+        };
+        let entry = dict.entry(dict_core::EntryId(id))?;
+        ensure!(
+            shows(
+                &entry.relation_groups,
+                RelationKind::Synonym,
+                Some(RelationSource::Moby)
+            ),
+            "entry `{word}` does not show its Moby synonyms"
+        );
+        passed.push(format!("entry `{word}` shows Moby Thesaurus synonyms"));
+    }
     Ok(passed)
 }
 
@@ -478,6 +573,29 @@ mod tests {
         .unwrap();
         assert_eq!(stats.lines_kept, 2);
         assert_eq!(read_gz(&dir.0.join("out.gz")), "a\nb\n");
+    }
+
+    #[test]
+    fn first_row_distinguishes_no_rows_from_sql_errors() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t(a INTEGER); INSERT INTO t VALUES (7);")
+            .unwrap();
+        let some: Option<i64> = first_row!(&conn, "SELECT a FROM t", "t", |r| r.get(0)).unwrap();
+        assert_eq!(some, Some(7));
+        let none: Option<i64> =
+            first_row!(&conn, "SELECT a FROM t WHERE a > 100", "t", |r| r.get(0)).unwrap();
+        assert_eq!(none, None);
+        let err = first_row!(&conn, "SELECT nope FROM t", "relations", |r| r
+            .get::<_, i64>(0))
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("querying the sample for relations"),
+            "{err:#}"
+        );
+        let err = first_row!(&conn, "SELECT a FROM missing_table", "relations", |r| r
+            .get::<_, i64>(0))
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("missing_table"), "{err:#}");
     }
 
     #[test]
@@ -571,7 +689,7 @@ mod tests {
         )
         .unwrap();
         let args = SmokeArgs {
-            raw: Some(raw),
+            raw: Some(raw.clone()),
             every: 1,
             out: Some(dir.0.join("out")),
         };
@@ -579,5 +697,27 @@ mod tests {
         assert!(dir.0.join("out/dict.db").is_file());
         let m = Manifest::load(&dir.0.join("out/raw/manifest.toml")).unwrap();
         assert_eq!(m.files.len(), 2);
+
+        // With the Moby file: copied, in the manifest, and its rows checked.
+        let moby = importer::sources::source(importer::sources::MOBY_ID);
+        fixtures::moby::write_moby(
+            &fixtures::moby::line("happy", &["merry", "jolly"]),
+            &raw.join(&moby.file),
+        )
+        .unwrap();
+        run(&dir.0, &args).unwrap();
+        assert!(dir.0.join("out/raw").join(&moby.file).is_file());
+        let m = Manifest::load(&dir.0.join("out/raw/manifest.toml")).unwrap();
+        assert_eq!(m.files.len(), 3);
+        let d = Dict::open(dir.0.join("out/dict.db")).unwrap();
+        let n: i64 = d
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM relations WHERE source = 'moby'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(n > 0);
     }
 }
